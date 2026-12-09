@@ -2010,3 +2010,40 @@ class SlotProtocolAndExclusiveLogitsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_a_second_request_during_the_solo_prefill_does_not_abort_the_engine(self):
+        """A request runs alone on the carrier when a second one comes while the first is still inside its prefill: the scheduler
+        must not cancel the engine (a prefill cancel aborts the engine and stops the server).  The first request moves into a slot at
+        its first pass boundary and both requests get their ids."""
+        self.model(eos_every=0)
+        self.stub.draft_mode(self.e, 0)
+        self.stub.delay_us(300)
+        self.stub.prefill_delay_us(30000)                  # a 30 ms prefill
+        s = self.sched(2)
+        out = {}
+
+        def j0():
+            try:
+                with ScheduledEngine(s) as se:
+                    se.set_sampling(GREEDY)
+                    out["r0"] = se.generate([101, 102, 103], 60)
+            except BaseException as ex:                    # noqa: BLE001
+                out["e0"] = ex
+        th = threading.Thread(target=j0, daemon=True)
+        th.start()
+        wait_for(lambda: s.status()["slots_busy"] >= 1)    # job 0 is on the carrier, inside its prefill
+        time.sleep(0.005)
+        try:
+            with ScheduledEngine(s) as se:
+                se.set_sampling(MIXED[1])
+                out["r1"] = se.generate([201, 202], 40)
+        except BaseException as ex:                        # noqa: BLE001
+            out["e1"] = ex
+        th.join(30)
+        self.assertIsNone(s.error, "the engine failed: %s" % (s.error,))
+        self.assertNotIn("e0", out)
+        self.assertNotIn("e1", out)
+        self.assertEqual(out["r0"].ids, self.single([101, 102, 103], 60, GREEDY).ids)
+        self.assertEqual(out["r1"].ids, self.single([201, 202], 40, MIXED[1]).ids)
+        self.assertGreaterEqual(out["r0"].stats["moves"], 1)
+        self.assertEqual(s.status()["slots_busy"], 0)
