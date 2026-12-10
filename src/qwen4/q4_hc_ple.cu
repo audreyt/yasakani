@@ -1225,6 +1225,7 @@ __global__ void k_ple_gate_and_norm(
   float tk = 0.0f, tq = 0.0f;
   #pragma unroll
   for (int k = 0; k < 8; ++k) { tk += s0[k]; tq += s1[k]; }
+  __syncthreads();  // Finish all norm reads before any warp reuses s0 for dot partials.
   const float rk = rsqrtf(tk * (1.0f / 2048.0f) + eps);
   const float rq = rsqrtf(tq * (1.0f / 2048.0f) + eps);
 
