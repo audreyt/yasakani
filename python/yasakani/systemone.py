@@ -741,7 +741,7 @@ def run_systemone(
             if prepared_images:
                 adapter = getattr(runner, "_adapter", None)
                 if adapter is not None and hasattr(adapter, "prefill"):
-                    res = adapter.prefill(arr, mm_images=prepared_images, want_logits=False)
+                    res = adapter.prefill(arr, visual=prepared_images, want_logits=False)
                     return int(res.first_token), int(res.cached_tokens)
                 if hasattr(runner, "_prefill_prompt"):
                     class _DummyUsage:
