@@ -3069,9 +3069,18 @@ __global__ void k_shared_gate_add(const float* __restrict__ x, const float* __re
 }
 
 // ---- 2-Stage Parallel Argmax (PDL for T==1, Batched for T>=1) ----
+constexpr int32_t kArgmaxNegInf = -0x7f800000;
+
+// Order FP32 scores without flushing subnormals in fast-math builds. Both zeros tie.
+__device__ __forceinline__ int32_t argmax_score(float value) {
+  const int32_t bits = __float_as_int(value);
+  if ((bits & 0x7fffffff) > 0x7f800000) return kArgmaxNegInf;  // Ignore NaNs.
+  return bits < 0 ? INT32_MIN - bits : bits;
+}
+
 template <bool UsePDL>
 __global__ void k_argmax_stage1_pdl(const float* lg, int V, float* __restrict__ bv_out, int32_t* __restrict__ bi_out) {
-  __shared__ float sv[8];
+  __shared__ int32_t sv[8];
   __shared__ int si[8];
   const int tid = threadIdx.x;
   const int bid = blockIdx.x;
@@ -3079,28 +3088,28 @@ __global__ void k_argmax_stage1_pdl(const float* lg, int V, float* __restrict__ 
   const int stride = gridDim.x * 256;
   if constexpr (UsePDL) lb_pdl_wait();
   const float* row = lg + size_t(t) * V;
-  float bv = -1e30f;
+  int32_t bv = kArgmaxNegInf;
   int bi = 0;
   for (int i = bid * 256 + tid; i < V; i += stride) {
-    const float v = lb_ldca_f32(row + i);
+    const int32_t v = argmax_score(lb_ldca_f32(row + i));
     if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
   }
   #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
-    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    const int32_t ov = __shfl_xor_sync(0xffffffffu, bv, o);
     const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
   }
   if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
   __syncthreads();
   if (tid == 0) {
-    float fv = sv[0];
+    int32_t fv = sv[0];
     int fi = si[0];
     #pragma unroll
     for (int k = 1; k < 8; ++k) {
       if (sv[k] > fv || (sv[k] == fv && si[k] < fi)) { fv = sv[k]; fi = si[k]; }
     }
-    bv_out[size_t(t) * gridDim.x + bid] = fv;
+    bv_out[size_t(t) * gridDim.x + bid] = __int_as_float(fv);
     bi_out[size_t(t) * gridDim.x + bid] = fi;
   }
   if constexpr (UsePDL) lb_pdl_trigger();
@@ -3109,25 +3118,25 @@ __global__ void k_argmax_stage1_pdl(const float* lg, int V, float* __restrict__ 
 template <bool UsePDL>
 __global__ void k_argmax_stage2_pdl(const float* bv_in, const int32_t* bi_in,
                                     int n, int32_t* __restrict__ out_tok) {
-  __shared__ float sv[8];
+  __shared__ int32_t sv[8];
   __shared__ int si[8];
   const int tid = threadIdx.x;
   const int t = blockIdx.y;
   if constexpr (UsePDL) lb_pdl_wait();
   const float* bvr = bv_in + size_t(t) * n;
   const int32_t* bir = bi_in + size_t(t) * n;
-  float bv = (tid < n) ? lb_ldca_f32(bvr + tid) : -1e30f;
+  int32_t bv = (tid < n) ? __float_as_int(lb_ldca_f32(bvr + tid)) : kArgmaxNegInf;
   int bi = (tid < n) ? lb_ldca_i32(bir + tid) : 0;
   #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
-    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    const int32_t ov = __shfl_xor_sync(0xffffffffu, bv, o);
     const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
   }
   if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
   __syncthreads();
   if (tid == 0) {
-    float fv = sv[0];
+    int32_t fv = sv[0];
     int fi = si[0];
     #pragma unroll
     for (int k = 1; k < 8; ++k) {
