@@ -3069,12 +3069,12 @@ __global__ void k_shared_gate_add(const float* __restrict__ x, const float* __re
 }
 
 // ---- 2-Stage Parallel Argmax (PDL for T==1, Batched for T>=1) ----
-constexpr int32_t kArgmaxNegInf = -0x7f800000;
+constexpr int32_t kArgmaxInvalidScore = INT32_MIN;
 
 // Order FP32 scores without flushing subnormals in fast-math builds. Both zeros tie.
 __device__ __forceinline__ int32_t argmax_score(float value) {
   const int32_t bits = __float_as_int(value);
-  if ((bits & 0x7fffffff) > 0x7f800000) return kArgmaxNegInf;  // Ignore NaNs.
+  if ((bits & 0x7fffffff) > 0x7f800000) return kArgmaxInvalidScore;  // Below every non-NaN score.
   return bits < 0 ? INT32_MIN - bits : bits;
 }
 
@@ -3088,8 +3088,8 @@ __global__ void k_argmax_stage1_pdl(const float* lg, int V, float* __restrict__ 
   const int stride = gridDim.x * 256;
   if constexpr (UsePDL) lb_pdl_wait();
   const float* row = lg + size_t(t) * V;
-  int32_t bv = kArgmaxNegInf;
-  int bi = 0;
+  int32_t bv = kArgmaxInvalidScore;
+  int bi = 0;  // A row with no valid score returns token zero.
   for (int i = bid * 256 + tid; i < V; i += stride) {
     const int32_t v = argmax_score(lb_ldca_f32(row + i));
     if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
@@ -3125,7 +3125,7 @@ __global__ void k_argmax_stage2_pdl(const float* bv_in, const int32_t* bi_in,
   if constexpr (UsePDL) lb_pdl_wait();
   const float* bvr = bv_in + size_t(t) * n;
   const int32_t* bir = bi_in + size_t(t) * n;
-  int32_t bv = (tid < n) ? __float_as_int(lb_ldca_f32(bvr + tid)) : kArgmaxNegInf;
+  int32_t bv = (tid < n) ? __float_as_int(lb_ldca_f32(bvr + tid)) : kArgmaxInvalidScore;
   int bi = (tid < n) ? lb_ldca_i32(bir + tid) : 0;
   #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {

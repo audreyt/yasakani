@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "q4_kernels.cuh"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -18,21 +19,26 @@ void check(cudaError_t status) {
 
 int main() {
   constexpr int vocab = 248320;
-  constexpr int rows = 4;
+  constexpr int rows = 8;
   constexpr int parts = 256;
   constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
   constexpr float tiny = std::numeric_limits<float>::denorm_min();
   std::vector<float> logits(size_t(vocab) * rows, -inf);
   logits[3] = -3e30f;
   logits[vocab - 2] = -2e30f;
   logits[vocab + 127] = -0.0f;
   logits[vocab + 128] = +0.0f;
-  logits[2 * vocab] = std::numeric_limits<float>::quiet_NaN();
+  logits[2 * vocab] = nan;
   logits[2 * vocab + 5] = 0.0f;
   logits[2 * vocab + 65536] = tiny;
   logits[3 * vocab + 9] = -2 * tiny;
   logits[3 * vocab + 65537] = -tiny;
-  const std::array<int32_t, rows> expected{vocab - 2, 127, 65536, 65537};
+  logits[4 * vocab] = nan;  // A real -inf must beat the NaN at token zero.
+  // Row 5 is all -inf. Row 6 exercises the all-NaN fallback.
+  std::fill_n(logits.begin() + 6 * vocab, vocab, nan);
+  std::fill_n(logits.begin() + 7 * vocab, vocab, 1.0f);
+  const std::array<int32_t, rows> expected{vocab - 2, 127, 65536, 65537, 1, 0, 0, 0};
 
   float *device_logits = nullptr, *scores = nullptr;
   int32_t *ids = nullptr, *winners = nullptr;
@@ -67,5 +73,5 @@ int main() {
   check(cudaFree(ids));
   check(cudaFree(scores));
   check(cudaFree(device_logits));
-  std::puts("Qwen4 GPU argmax preserves extreme scores, subnormals, and signed-zero ties");
+  std::puts("Qwen4 GPU argmax preserves FP32 order, ignores NaNs, and returns token zero for an all-NaN row");
 }
