@@ -248,7 +248,7 @@ class TestQuickstartLoopWeb(unittest.TestCase):
             self.assertEqual(code, 202)
             self.assertEqual(body["model"], "quality")
             self.assertEqual(body["loop"], 3)
-            self.assertTrue(ctrl.event.is_set())
+            self.assertTrue(ctrl.event.wait(5), "switch was not handed to the launcher")
             self.assertEqual(ctrl.action, "switch")
             self.assertEqual(ctrl.model, "quality")
             self.assertEqual(ctrl.loop_passes, 3)
