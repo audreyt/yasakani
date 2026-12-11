@@ -176,9 +176,17 @@ class QualificationTests(unittest.TestCase):
                                   limits=qualify.Limits(exact=True))
         self.assertEqual(len(results), 9)
         self.assertEqual({row["status"] for row in results}, {"passed"})
+        expected = []
+        for start in (508, 2044):
+            expected.extend(("verify", p, 8, logits, False, False)
+                            for logits in (True, False) for p in (start, start + 8))
+            expected.extend(("verify", start, n, False, False, False) for n in range(1, 8))
         self.assertEqual([event for event in candidate.events if event[0] == "verify"],
-                         [("verify", p, 8, logits, False, False)
-                          for start in (508, 2044) for logits in (True, False) for p in (start, start + 8)])
+                         expected)
+        for result in (row for row in results if row["case"] == "verify"):
+            self.assertEqual([item["committed"] for item in result["partial_commits"]], list(range(1, 8)))
+            for item in result["partial_commits"]:
+                self.assertEqual(item["continuation"]["position"], result["prefix"] + item["committed"] + 1)
         self.assertIn(("prefill", 2047, 2080), candidate.events)
         self.assertIn(("prefill", 2051, 2080), candidate.events)
         self.assertIn(("prefill", 0, 2080), reference.events)
@@ -252,12 +260,29 @@ class QualificationTests(unittest.TestCase):
             return Qwen4Engine("weights", "ple", max_ctx=4096, lib=lib)
 
         results = qualify.qualify(engine, TOKENS, cases=("verify",), limits=qualify.Limits(max_abs=0.125))
-        self.assertEqual(dll.verify_batch_calls, 8)
+        self.assertEqual(dll.verify_batch_calls, 22)
         for result in results:
             self.assertEqual(result["status"], "failed")
             self.assertEqual([row["max_abs_diff"] for row in result["rows"]], [0.25] * 16 + [0.0])
             self.assertTrue(all(row["top1_agreement"] for row in result["rows"]))
             self.assertEqual(result["argmax_only"]["status"], "passed")
+
+    def test_partial_verify_detects_corrupt_continuation(self):
+        class BadPartialCommit(ToyEngine):
+            def verify_batch_logits(self, tokens, **kwargs):
+                batch = super().verify_batch_logits(tokens, **kwargs)
+                if len(tokens) == 4:
+                    self.history ^= 1
+                return batch
+
+        results = qualify.qualify(BadPartialCommit, TOKENS, reference_factory=ToyEngine, cases=("verify",))
+        for result in results:
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["argmax_only"]["status"], "passed")
+            [failed] = [item for item in result["partial_commits"] if item["status"] == "failed"]
+            self.assertEqual(failed["committed"], 4)
+            self.assertTrue(all(row["passed"] for row in failed["rows"]))
+            self.assertFalse(failed["continuation"]["passed"])
 
     def test_cli_writes_parseable_report_and_reports_incomplete_coverage(self):
         engine = ToyEngine()

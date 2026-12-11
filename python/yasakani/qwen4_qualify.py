@@ -145,26 +145,48 @@ def _decode(engine, tokens, start, *, graph=False):
         yield _row(engine, engine.step(tokens[pos], use_graph=graph), pos + 1)
 
 
+def _verify_batch(engine, tokens, start, end, *, return_logits):
+    batch = engine.verify_batch_logits(tokens[start:end], return_logits=return_logits,
+                                       return_top1_val=False, allow_fallback=False)
+    if batch["used_fallback"] or engine.position() != end or len(batch["argmax"]) != end - start:
+        raise Qwen4Error(f"expected a native {end - start}-row verification ending at {end}")
+    if not return_logits and (batch["logits"] is not None or batch["top1_val"] is not None):
+        raise Qwen4Error("argmax-only verification returned host-scored outputs")
+    return [int(prediction) for prediction in batch["argmax"]], batch["logits"]
+
+
 def _verify(engine, tokens, start, *, return_logits):
     _prefill(engine, tokens, (start,))
     predictions = []
     rows = []
     for pos in range(start, start + DECODE_ROWS, VERIFY_WIDTH):
         end = pos + VERIFY_WIDTH
-        batch = engine.verify_batch_logits(tokens[pos:end], return_logits=return_logits,
-                                           return_top1_val=False, allow_fallback=False)
-        if batch["used_fallback"] or engine.position() != end or len(batch["argmax"]) != VERIFY_WIDTH:
-            raise Qwen4Error(f"expected a native {VERIFY_WIDTH}-row verification ending at {end}")
-        ids = [int(prediction) for prediction in batch["argmax"]]
+        ids, logits = _verify_batch(engine, tokens, pos, end, return_logits=return_logits)
         predictions.extend(ids)
         if return_logits:
-            for i, (prediction, logits) in enumerate(zip(ids, batch["logits"], strict=True), pos + 1):
-                rows.append(Row(i, prediction, logits))
-        elif batch["logits"] is not None or batch["top1_val"] is not None:
-            raise Qwen4Error("argmax-only verification returned host-scored outputs")
+            for i, (prediction, logit_row) in enumerate(zip(ids, logits, strict=True), pos + 1):
+                rows.append(Row(i, prediction, logit_row))
     pos = start + DECODE_ROWS
     continuation = _row(engine, engine.step(tokens[pos], use_graph=False), pos + 1)
     return predictions, rows, continuation
+
+
+def _verify_partial_commits(engine, tokens, start):
+    for end in range(start + 1, start + VERIFY_WIDTH):
+        _prefill(engine, tokens, (start,))
+        predictions, _ = _verify_batch(engine, tokens, start, end, return_logits=False)
+        yield predictions, _row(engine, engine.step(tokens[end], use_graph=False), end + 1)
+
+
+def _compare_argmax(reference, predictions, continuation, top_k, limits):
+    rows = [
+        {"position": ref.position, "reference_prediction": ref.prediction,
+         "candidate_prediction": got, "passed": ref.prediction == got}
+        for ref, got in zip(reference[:-1], predictions, strict=True)
+    ]
+    followup = _compare_row(reference[-1], continuation, top_k, limits)
+    passed = followup["passed"] and all(row["passed"] for row in rows)
+    return {"rows": rows, "continuation": followup, "status": "passed" if passed else "failed"}
 
 
 def _prefill_rows(engine, tokens, ends):
@@ -355,7 +377,8 @@ def qualify(
                         _, logits, continuation = _verify(engine, tokens, start, return_logits=True)
                         # The first run committed its input. Replay from the same prefix with neither host output.
                         predictions, _, argmax_continuation = _verify(engine, tokens, start, return_logits=False)
-                        rows = ([*logits, continuation], predictions, argmax_continuation)
+                        partial = list(_verify_partial_commits(engine, tokens, start))
+                        rows = ([*logits, continuation], predictions, argmax_continuation, partial)
                     else:
                         rows = list(_decode(engine, tokens, start, graph=True))
                     captured.append((case, start, {"prefix": start, "wrap": wrap}, rows))
@@ -386,18 +409,15 @@ def qualify(
             argmax_passed = True
             if case == "verify":
                 reference = list(reference)
-                candidate, predictions, continuation = candidate
-                argmax_rows = [
-                    {"position": ref.position, "reference_prediction": ref.prediction,
-                     "candidate_prediction": got, "passed": ref.prediction == got}
-                    for ref, got in zip(reference[:-1], predictions, strict=True)
+                candidate, predictions, continuation, partial = candidate
+                details["argmax_only"] = _compare_argmax(reference, predictions, continuation, top_k, limits)
+                details["partial_commits"] = [
+                    {"committed": len(ids), **_compare_argmax(reference[:len(ids) + 1], ids, followup, top_k, limits)}
+                    for ids, followup in partial
                 ]
-                followup = _compare_row(reference[-1], continuation, top_k, limits)
-                argmax_passed = followup["passed"] and all(row["passed"] for row in argmax_rows)
-                details["argmax_only"] = {
-                    "rows": argmax_rows, "continuation": followup,
-                    "status": "passed" if argmax_passed else "failed",
-                }
+                argmax_passed = details["argmax_only"]["status"] == "passed" and all(
+                    item["status"] == "passed" for item in details["partial_commits"]
+                )
             rows = [_compare_row(ref, got, top_k, limits) for ref, got in zip(reference, candidate, strict=True)]
             results.append({"case": case, **details, "rows": rows,
                             "status": "passed" if argmax_passed and all(row["passed"] for row in rows) else "failed"})
@@ -409,7 +429,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Compare Qwen4 inference paths on identical token IDs and write a JSON report.",
         epilog="Exit codes: 0 passed, 1 mismatch or nonfinite value, 2 usage or engine error, 3 incomplete coverage. "
                "Top-1 must agree. Top-k overlap and FP32 differences are reported. "
-               "Verify compares materialized logits and runs a separate device argmax check. "
+               "Verify compares materialized logits, device argmax, and partial commits of 1–7 tokens. "
                "Self-check compares layer checksums from a separate cold prefill.",
     )
     parser.add_argument("--weights", type=Path, required=True, help="Qwen4 weights container")
@@ -478,7 +498,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         detail = result.get("reason", result.get("coverage_gap"))
         if "argmax_only" in result:
             materialized = "passed" if all(row["passed"] for row in result["rows"]) else "failed"
-            detail = f"materialized logits {materialized}, device argmax {result['argmax_only']['status']}"
+            short = "passed" if all(item["status"] == "passed" for item in result["partial_commits"]) else "failed"
+            detail = (f"materialized logits {materialized}, device argmax {result['argmax_only']['status']}, "
+                      f"partial commits {short}")
         print(f"{result['case']}{position} {result['status']}" + (f" ({detail})" if detail else ""))
     print(f"Qwen4 qualification {status}. JSON report written to {args.output}")
     return {"passed": 0, "failed": 1, "incomplete": 3}[status]
