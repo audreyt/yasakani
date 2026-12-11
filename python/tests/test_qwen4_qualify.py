@@ -47,6 +47,9 @@ class ToyEngine:
     def position(self):
         return self.pos
 
+    def suppressed_count(self):
+        return 0
+
     def get_logits(self):
         return self.logits.copy()
 
@@ -68,13 +71,15 @@ class ToyEngine:
         self.events.append(("step", self.pos, use_graph))
         return self._consume(token)
 
-    def verify_batch_logits(self, tokens, *, return_top1_val, allow_fallback):
-        self.events.append(("verify", self.pos, len(tokens), allow_fallback))
+    def verify_batch_logits(self, tokens, *, return_logits, return_top1_val, allow_fallback):
+        self.events.append(("verify", self.pos, len(tokens), return_logits, return_top1_val, allow_fallback))
         predictions, logits = [], []
         for token in tokens:
             predictions.append(self._consume(token))
-            logits.append(self.get_logits())
-        return {"logits": np.stack(logits), "argmax": predictions, "used_fallback": False}
+            if return_logits:
+                logits.append(self.get_logits())
+        return {"logits": np.stack(logits) if return_logits else None, "argmax": predictions,
+                "top1_val": None, "used_fallback": False}
 
     def step_draft(self, frontier, *, max_draft):
         self.events.append(("draft", self.pos, max_draft))
@@ -136,6 +141,34 @@ class NumericTests(unittest.TestCase):
 
 
 class QualificationTests(unittest.TestCase):
+    def test_native_ctypes_detects_corruption_only_in_argmax_output(self):
+        class WrongDeviceArgmax(_MockQwen4VerifyDll):
+            def _reg(self, name, restype, argtypes, fn):
+                if name != "yskn_q4_verify_batch_logits":
+                    return super()._reg(name, restype, argtypes, fn)
+
+                def verify(handle, tokens, n, logits, argmax, top1):
+                    rc = fn(handle, tokens, n, logits, argmax, top1)
+                    if not logits and not top1:
+                        argmax[0] = (argmax[0] + 1) % self.vocab
+                    return rc
+
+                super()._reg(name, restype, argtypes, verify)
+
+        lib = Qwen4NativeLib(cdll=WrongDeviceArgmax())
+
+        def engine():
+            return Qwen4Engine("weights", "ple", max_ctx=4096, lib=lib)
+
+        results = qualify.qualify(engine, TOKENS, cases=("verify",), limits=qualify.Limits(exact=True))
+        self.assertEqual([result["status"] for result in results], ["failed", "failed"])
+        for result in results:
+            self.assertTrue(all(row["passed"] for row in result["rows"]))
+            argmax = result["argmax_only"]
+            self.assertEqual([row["position"] for row in argmax["rows"] if not row["passed"]],
+                             [result["prefix"] + 1, result["prefix"] + 9])
+            self.assertTrue(argmax["continuation"]["passed"])
+
     @mock.patch.dict("os.environ", {"YSKN_Q4_CUDA_GRAPH": "1"})
     def test_suite_routes_identical_histories_and_crosses_boundaries(self):
         candidate, reference = ToyEngine(), ToyEngine()
@@ -144,7 +177,8 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(len(results), 9)
         self.assertEqual({row["status"] for row in results}, {"passed"})
         self.assertEqual([event for event in candidate.events if event[0] == "verify"],
-                         [("verify", p, 8, False) for p in (508, 516, 2044, 2052)])
+                         [("verify", p, 8, logits, False, False)
+                          for start in (508, 2044) for logits in (True, False) for p in (start, start + 8)])
         self.assertIn(("prefill", 2047, 2080), candidate.events)
         self.assertIn(("prefill", 2051, 2080), candidate.events)
         self.assertIn(("prefill", 0, 2080), reference.events)
@@ -192,6 +226,14 @@ class QualificationTests(unittest.TestCase):
         self.assertIsNone(result["layers"][1]["candidate"])
         json.dumps(result, allow_nan=False)
 
+    def test_suppression_prevents_device_argmax_coverage(self):
+        engine = ToyEngine()
+        engine.suppressed_count = lambda: 1
+        [result] = qualify.qualify(lambda: engine, TOKENS, cases=("verify",))
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("suppression", result["reason"])
+        self.assertEqual(engine.events, [("open",), ("close",)])
+
     def test_context_and_tokens_are_validated(self):
         with self.assertRaisesRegex(ValueError, "2081"):
             qualify.qualify(ToyEngine, TOKENS[:-1], cases=("prefill",))
@@ -210,11 +252,12 @@ class QualificationTests(unittest.TestCase):
             return Qwen4Engine("weights", "ple", max_ctx=4096, lib=lib)
 
         results = qualify.qualify(engine, TOKENS, cases=("verify",), limits=qualify.Limits(max_abs=0.125))
-        self.assertEqual(dll.verify_batch_calls, 4)
+        self.assertEqual(dll.verify_batch_calls, 8)
         for result in results:
             self.assertEqual(result["status"], "failed")
             self.assertEqual([row["max_abs_diff"] for row in result["rows"]], [0.25] * 16 + [0.0])
             self.assertTrue(all(row["top1_agreement"] for row in result["rows"]))
+            self.assertEqual(result["argmax_only"]["status"], "passed")
 
     def test_cli_writes_parseable_report_and_reports_incomplete_coverage(self):
         engine = ToyEngine()
