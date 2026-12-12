@@ -1642,6 +1642,37 @@ def _inkling2_command(args):
     return dispatch(name, args)
 
 
+def cmd_serve_clef(args) -> int:
+    from types import SimpleNamespace
+    from .server import ServerConfig
+
+    cli_common.validate_serve_args(args)
+    path = Path(args.checkpoint)
+    if not (path / "model.safetensors.index.json").is_file():
+        raise YasakaniError("serve-clef requires the full Clef-2 checkpoint, including model.safetensors.index.json")
+    try:
+        from safetensors import SafetensorError
+        from .clef import ClefAdapter
+        from .clef_checkpoint import ClefCheckpoint
+        from .qwen4_tokenizer import Qwen4Tokenizer
+    except ImportError as ex:
+        raise YasakaniError(f"serve-clef requires yasakani[clef-full]: {ex}") from ex
+    cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, model_id="Cloudflare/clef-2")
+    cfg.decisions_only = True
+
+    def setup(_state, cfg, base):
+        try:
+            tokenizer = Qwen4Tokenizer(path / "tiktoken.model")
+            cfg.clef_adapter = ClefAdapter(path)
+            engine = ClefCheckpoint(path, args.device)
+        except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as ex:
+            raise YasakaniError(f"cannot load Clef-2 checkpoint: {ex}") from ex
+        runner = SimpleNamespace(engine=engine, tok=tokenizer)
+        return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
+
+    return cli_common.run_serve(args, cfg, setup, hooks=cli_common.hooks_from_cli_module(sys.modules[__name__]))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="yasakani", description="Run Qwen3.8-27B locally on one NVIDIA RTX GPU with the YASAKANI engine "
                                                            "(tested on the RTX 5090 under Windows).")
@@ -1657,6 +1688,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("verify", help="check the model files against the checksums listed in yasakani.json")
     _add_model_dir_args(sp)
     sp.set_defaults(func=cmd_verify)
+
+    sp = sub.add_parser("serve-clef", help="serve text decisions from a full local Cloudflare/clef-2 checkpoint")
+    sp.add_argument("--checkpoint", required=True, metavar="DIR", help="original BF16 checkpoint and joint head")
+    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="text backbone device (default: cpu)")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=DEFAULT_PORT)
+    sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"))
+    sp.set_defaults(func=cmd_serve_clef)
 
     sp = sub.add_parser("serve", help="start the OpenAI-compatible server")
     _add_engine_args(sp)

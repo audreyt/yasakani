@@ -23,6 +23,7 @@ yasakani = "yasakani.cli:main"
 [project.optional-dependencies]
 vision = ["Pillow>=10"]
 clef = ["torch>=2.1", "safetensors>=0.4"]
+clef-full = ["torch>=2.6", "safetensors>=0.4", "transformers>=5.27.1,<6", "accelerate>=1"]
 
 [tool.setuptools]
 packages = ["yasakani", "yasakani.core", "yasakani.families"]

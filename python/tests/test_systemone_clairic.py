@@ -7,6 +7,7 @@ import base64
 import ctypes as C
 import http.client
 import json
+import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
@@ -273,6 +274,14 @@ class TestChineseNumbers(unittest.TestCase):
 
 
 class TestSystemOneAndClairic(unittest.TestCase):
+    def test_serve_clef_requires_backbone_before_starting_server(self):
+        from yasakani import cli
+
+        with tempfile.TemporaryDirectory() as folder:
+            args = cli.build_parser().parse_args(["serve-clef", "--checkpoint", folder])
+            with self.assertRaisesRegex(cli.YasakaniError, "model.safetensors.index.json"):
+                args.func(args)
+
     def _make_scorer(self):
         def scorer(prompt: str) -> Dict[str, float]:
             # Extract JSON payload after "Task:\n" (empty during shared-prefix-only prefill!)
@@ -601,6 +610,7 @@ class TestSystemOneAndClairic(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(data["answers"]["q"]["choice"], "a")
             self.assertEqual(data["answers"]["ok"]["noul"], 0.9)
+            adapter_answers = data["answers"]
             self.assertEqual(data["usage"], {"input_tokens": 123, "output_tokens": 0})
             for override, status in (({"questions": {}}, 422), ({"debias": "reverse"}, 400),
                                      ({"videos": ["unsupported"]}, 400)):
@@ -621,6 +631,15 @@ class TestSystemOneAndClairic(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(data["answers"]["due"]["value"], "2026-11-02")
             cfg.clef_adapter.score.assert_called_once()
+
+            # The standalone checkpoint is a decision model, not a chat engine.
+            cfg.decisions_only = True
+            for endpoint in ("chat/completions", "messages", "responses", "clairic", "extract"):
+                code, _, _ = req("POST", f"/v1/{endpoint}", record)
+                self.assertEqual(code, 404, endpoint)
+            code, result, _ = req("POST", "/v1/systemone", record)
+            self.assertEqual(code, 200)
+            self.assertEqual(result["answers"], adapter_answers)
         finally:
             srv.shutdown()
             srv.server_close()
