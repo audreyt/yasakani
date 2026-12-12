@@ -1691,6 +1691,74 @@ class _FakeSlotEngine:
         return self._logits_buf
 
 
+class _PrefillSpyEngine(_FakeSlotEngine):
+    """A _FakeSlotEngine that widens the carrier's prefill and counts the engine.cancel() calls that land inside it."""
+
+    def __init__(self, prefill_delay_s: float = 0.3, **kw):
+        super().__init__(**kw)
+        self.prefill_started = threading.Event()
+        self.cancel_during_prefill = 0
+        self._in_prefill = False
+        self._prefill_delay_s = float(prefill_delay_s)
+
+    def cancel(self) -> None:
+        if self._in_prefill:
+            self.cancel_during_prefill += 1
+        super().cancel()
+
+    def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False):
+        self._in_prefill = True
+        self.prefill_started.set()
+        time.sleep(self._prefill_delay_s)                 # stay inside the prefill until the second request arrives
+        first = {"done": False}
+        wrapped = on_tokens
+        if on_tokens is not None:
+            def wrapped(ids):
+                if not first["done"]:
+                    first["done"] = True
+                    self._in_prefill = False              # the first token: a cancel() from here on is safe
+                on_tokens(ids)
+        try:
+            return super().generate(prompt, max_new, stop_ids=stop_ids, on_tokens=wrapped, spec=spec, poll_s=poll_s,
+                                    frontier=frontier)
+        finally:
+            self._in_prefill = False
+            self.prefill_started.clear()
+
+
+class SoloPrefillCancelTests(unittest.TestCase):
+    """The scheduler must not engine.cancel() while a solo request is still inside its prefill (a prefill cancel aborts the engine)."""
+
+    def test_a_second_request_during_the_solo_prefill_does_not_cancel_the_engine(self):
+        eng = _PrefillSpyEngine()
+        s = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(s.close)
+        r1, r2 = {}, {}
+
+        def a():
+            with ScheduledEngine(s) as se:
+                se.set_sampling(GREEDY)
+                r1["res"] = se.generate([101, 102, 103], 8)
+
+        def b():
+            with ScheduledEngine(s) as se:
+                se.set_sampling(MIXED[1])
+                r2["res"] = se.generate([201, 202], 8)
+
+        ta = threading.Thread(target=a, daemon=True)
+        ta.start()
+        wait_for(lambda: eng.prefill_started.is_set(), what="the first request to enter its prefill")
+        tb = threading.Thread(target=b, daemon=True)      # its submit lands inside the first request's prefill
+        tb.start()
+        ta.join(15)
+        tb.join(15)
+        self.assertFalse(ta.is_alive())
+        self.assertFalse(tb.is_alive())
+        self.assertEqual(eng.cancel_during_prefill, 0, "engine.cancel() fired inside the solo request's prefill")
+        self.assertIn("res", r1)
+        self.assertIn("res", r2)
+
+
 class SlotProtocolAndExclusiveLogitsTests(unittest.TestCase):
     """Cross-platform tests for SlotEngineProtocol decoupling and re-entrant exclusive carrier logits."""
 
@@ -2010,40 +2078,3 @@ class SlotProtocolAndExclusiveLogitsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-    def test_a_second_request_during_the_solo_prefill_does_not_abort_the_engine(self):
-        """A request runs alone on the carrier when a second one comes while the first is still inside its prefill: the scheduler
-        must not cancel the engine (a prefill cancel aborts the engine and stops the server).  The first request moves into a slot at
-        its first pass boundary and both requests get their ids."""
-        self.model(eos_every=0)
-        self.stub.draft_mode(self.e, 0)
-        self.stub.delay_us(300)
-        self.stub.prefill_delay_us(30000)                  # a 30 ms prefill
-        s = self.sched(2)
-        out = {}
-
-        def j0():
-            try:
-                with ScheduledEngine(s) as se:
-                    se.set_sampling(GREEDY)
-                    out["r0"] = se.generate([101, 102, 103], 60)
-            except BaseException as ex:                    # noqa: BLE001
-                out["e0"] = ex
-        th = threading.Thread(target=j0, daemon=True)
-        th.start()
-        wait_for(lambda: s.status()["slots_busy"] >= 1)    # job 0 is on the carrier, inside its prefill
-        time.sleep(0.005)
-        try:
-            with ScheduledEngine(s) as se:
-                se.set_sampling(MIXED[1])
-                out["r1"] = se.generate([201, 202], 40)
-        except BaseException as ex:                        # noqa: BLE001
-            out["e1"] = ex
-        th.join(30)
-        self.assertIsNone(s.error, "the engine failed: %s" % (s.error,))
-        self.assertNotIn("e0", out)
-        self.assertNotIn("e1", out)
-        self.assertEqual(out["r0"].ids, self.single([101, 102, 103], 60, GREEDY).ids)
-        self.assertEqual(out["r1"].ids, self.single([201, 202], 40, MIXED[1]).ids)
-        self.assertGreaterEqual(out["r0"].stats["moves"], 1)
-        self.assertEqual(s.status()["slots_busy"], 0)
