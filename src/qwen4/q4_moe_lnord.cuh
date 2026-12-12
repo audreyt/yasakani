@@ -167,6 +167,18 @@ struct Q4MoeLnordWeights {
   int             w2_lut_stride = 0;
   const float*    w2_tau   = nullptr; // [E, H] = row_scale * lut_gamma(K_w2)
 
+  // Experimental expert cache: optional per-expert code pointers [E] in device memory. When non-null, the decode (T==1) kernels
+  // read expert e's codes at w13_eptr[e] / w2_eptr[e] instead of w13_lno + e*stride (other paths still use the base).
+  const uint4* const* w13_eptr = nullptr;
+  const uint4* const* w2_eptr  = nullptr;
+  // Same tables for the T > 1 kernels (prompt reads, verify blocks). They only read the tables; nothing resolves or fills
+  // the cache when T > 1, so they see whatever decode left in the slots. nullptr = base pointer (default).
+  const uint4* const* w13_eptr_mt = nullptr;
+  const uint4* const* w2_eptr_mt  = nullptr;
+  // True when this layer's routed-expert codes live in pinned host RAM (YSKN_Q4_HOST_EXPERT_LAYERS). Lets the prefill pick
+  // a slicing that suits PCIe-bound reads (YSKN_Q4_PF_TILE64=host) without changing the result.
+  bool experts_in_host = false;
+
   // Shared H512 rotation signs (+1 / -1 as int8_t)
   const int8_t* sg_in_w13  = nullptr; // [H=2048] REQUIRED (input rotation shared by all 8 experts!)
   const int8_t* sg_out_g   = nullptr; // [I=512]  OPTIONAL (nullptr -> no W13 gate output rotation)
@@ -174,6 +186,39 @@ struct Q4MoeLnordWeights {
   const int8_t* sg_in_w2   = nullptr; // [I=512]  REQUIRED (input rotation for W2)
   const int8_t* sg_out_w2  = nullptr; // [H=2048] OPTIONAL (nullptr -> no W2 output rotation; shared!)
 };
+
+// Experimental: VRAM cache of routed experts for the layers whose codes live in pinned mapped host RAM.
+// Global LRU over S slots (one expert = its w13 + w2 codes). Decode (T==1) only: after the router, a 1-block kernel
+// resolves the 8 experts (hit -> slot; miss -> evict the least recently used slot not used by this call) and points the
+// per-expert pointer tables at the slots; a second kernel copies the missing experts from host RAM. Codes in host RAM stay
+// complete, so prompt/verify paths (base pointer) are unchanged. Keys are l*256+e with l = layer - L0.
+struct Q4XCache {
+  int M = 0;                    // cached layers (the last M)
+  int S = 0;                    // slots (>= 16)
+  int L0 = 0;                   // first cached layer id
+  int32_t* map = nullptr;       // [M*256] slot or -1
+  int32_t* owner = nullptr;     // [S] key or -1
+  unsigned long long* stamp = nullptr;  // [S] last use (0 = never); 64-bit: the clock ticks once per cached-layer call and
+                                        // must never wrap (a wrapped clock could make a slot used by this call the LRU victim)
+  unsigned long long* clock = nullptr;  // [1]
+  int32_t* miss = nullptr;      // [1 + 2*8]: n, then (slot, key)
+  unsigned long long* stats = nullptr;  // [3]: hits, misses, invariant violations (YSKN_Q4_EXPERT_CACHE_CHECK=1)
+  int check = 0;                // 1 = verify map/owner/eptr after every resolve (debug, slow)
+  const uint4** eptr13 = nullptr;       // [M*256] per-expert w13 pointers (slot or host base)
+  const uint4** eptr2 = nullptr;        // [M*256]
+  const uint4* const* base13 = nullptr; // [M] device-mapped host codes per layer
+  const uint4* const* base2 = nullptr;  // [M]
+  const unsigned long long* n13 = nullptr;  // [M] uint4 per expert (w13)
+  const unsigned long long* n2 = nullptr;   // [M]
+  uint4* pool13 = nullptr;
+  uint4* pool2 = nullptr;
+  unsigned long long slot13 = 0;  // uint4 per slot (max over layers)
+  unsigned long long slot2 = 0;
+};
+
+void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s);
+// Invariants: every slot v with owner[v] = key >= 0 has map[key] == v and eptr13/2[key] pointing at slot v; every key with
+// map[key] == v >= 0 has owner[v] == key; every key with map[key] == -1 has eptr13/2[key] at its host base.
 
 struct Q4MoeLnordWorkspace {
   static constexpr int kE = 256;

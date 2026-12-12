@@ -227,11 +227,31 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
                         "not change.  auto: used when a long match exists and it pays; off.  Default: $YASAKANI_INK2_COPY or off")
     g.add_argument("--copy-min", type=int, default=None, metavar="N",
                    help="shortest match (ids) that copy decoding uses, 4 to 64 (default: $YASAKANI_INK2_COPY_MIN or 8)")
-    _add_qwen4_args(sp)
+    _add_qwen4_args(sp, host_experts=True)
 
 
-def _add_qwen4_args(sp: argparse.ArgumentParser) -> None:
+def _vram_budget_mib_arg(value: str) -> int:
+    try:
+        return cli_common.parse_vram_budget_mib(value)
+    except ValueError as ex:
+        raise argparse.ArgumentTypeError(str(ex)) from ex
+
+
+def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) -> None:
     g = sp.add_argument_group("Qwen4-35B-A3B (model folders with architecture qwen4_moe; other models do not use these)")
+    if host_experts:
+        g.add_argument("--host-expert-layers", default="off", metavar="{auto,off,N}",
+                       help="place the last N LNORD expert-code layers in pinned host RAM (0..40); "
+                            "auto: cover the planned VRAM deficit, off: disabled (default). "
+                            "YSKN_Q4_HOST_EXPERT_LAYERS takes precedence")
+        g.add_argument("--expert-cache", default="off", metavar="{auto,off,S}",
+                       help="experimental: VRAM cache of host-resident experts for decode (needs --host-expert-layers). "
+                            "auto: 2 more layers in host RAM, their VRAM holds the cache (same VRAM); S: slots (16..65536, "
+                            "covered by more host layers under --host-expert-layers auto); off (default). "
+                            "YSKN_Q4_EXPERT_CACHE_SLOTS takes precedence")
+    g.add_argument("--vram-budget-mib", type=_vram_budget_mib_arg, default=None, metavar="M",
+                   help="plan Qwen4 with at most M MiB free VRAM (0 disables; 2048..1048576). "
+                        "Default: $YASAKANI_VRAM_BUDGET_MIB or 0; the CLI option takes precedence")
     g.add_argument("--ple-mode", choices=("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"), default=None,
                    help="Layer-1 20.5B PLE N-gram table Host RAM / VRAM tier: auto (default: fp8_pinned on >=32 GB RAM, "
                         "q4_pinned on 16-32 GB, else mmap), fp8_pinned (19.07 GiB), q4_pinned (9.83 GiB), mmap, or vram.  "

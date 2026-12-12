@@ -1841,6 +1841,23 @@ class EngineQwen4 {
   std::map<std::pair<int, int>, int8_t*> d_lnord_signs_;
 
   uint8_t* h_ple_pinned_ = nullptr;
+  // YSKN_Q4_HOST_EXPERT_LAYERS=N: routed-expert codes (w13_lno / w2_lno) of the last N MoE layers live in pinned,
+  // mapped host RAM (one cudaHostAlloc per tensor) and the kernels read them over PCIe (zero-copy).  0 = all in VRAM.
+  int host_expert_layers_ = 0;
+  Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
+  size_t host_expert_bytes_ = 0;
+  // Owns the pinned blocks: a member's destructor also runs when the constructor throws half-way through the load.
+  struct HostPinnedBlocks {
+    std::vector<void*> p;
+    void release() {
+      if (p.empty()) return;
+      (void)cudaDeviceSynchronize();  // no kernel may still read the mapped codes
+      for (void* q : p) cudaFreeHost(q);
+      p.clear();
+    }
+    ~HostPinnedBlocks() { release(); }
+  };
+  HostPinnedBlocks host_expert_allocs_;
   MmapFile ple_mmap_;
   bool ple_is_mmap_ = false;
   uint64_t ple_total_rows_ = 0;

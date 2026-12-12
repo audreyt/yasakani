@@ -200,6 +200,10 @@
       "vram_margin_mib": 512,
       "tight_16gb_margin_mib": 64,
       "tight_12gb_margin_mib": 44,
+      "host_expert_cuda_gap_mib": 400,
+      "host_expert_safety_mib": 256,
+      "host_expert_retry_step_mib": 512,
+      "host_expert_retries": 2,
       "linux_16gb_extra_margin_mib": 24,
       "dflash2_vram_gib": {
         "bf16": 0.74,

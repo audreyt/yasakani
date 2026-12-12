@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 from typing import (
     Any,
     Callable,
@@ -191,6 +192,21 @@ def read_magic4(path: PathLike) -> bytes:
             return fh.read(4)
     except OSError:
         return b""
+
+
+def read_qwen4_header(path: PathLike) -> Dict[str, Any]:
+    """Read only the Qwen4 container's JSON index (q4_format.hpp, 32-byte prefix)."""
+    with open(path, "rb") as fh:
+        prefix = fh.read(32)
+        if len(prefix) != 32 or prefix[:4] not in QWEN4_CONTAINER_MAGICS:
+            raise ValueError("not a Qwen4 weights container")
+        version, json_len = struct.unpack_from("<IQ", prefix, 4)
+        if version != 1 or json_len > os.fstat(fh.fileno()).st_size - 32:
+            raise ValueError("unsupported or truncated Qwen4 header")
+        header = json.loads(fh.read(json_len).decode("utf-8"))
+    if not isinstance(header, dict) or not isinstance(header.get("tensors"), list):
+        raise ValueError("Qwen4 header must contain a tensors list")
+    return header
 
 
 def sha256_file_progress(
@@ -1183,6 +1199,7 @@ __all__ = [
     "Qwen4PackCancelled",
     "Qwen4DownloadPlan",
     "read_magic4",
+    "read_qwen4_header",
     "sha256_file_progress",
     "qwen4_shared_dir",
     "is_v2_qwen4_weights_name",

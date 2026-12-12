@@ -76,6 +76,25 @@ def draft_policy(args) -> str:
     return raw
 
 
+def vram_budget_mib(args) -> int:
+    raw = getattr(args, "vram_budget_mib", None)
+    if raw is None:
+        raw = os.environ.get("YASAKANI_VRAM_BUDGET_MIB", "0")
+    try:
+        return cli_common.parse_vram_budget_mib(raw)
+    except ValueError as ex:
+        raise YasakaniError(str(ex)) from ex
+
+
+def _vram_budget_gap_mib() -> int:
+    from .qwen4_gpu_plan import Qwen4PlanError
+
+    raw = os.environ.get("YASAKANI_VRAM_BUDGET_GAP_MIB", "512")
+    if not (raw.isascii() and raw.isdecimal() and len(raw) <= 10 and 0 <= int(raw) <= 4096):
+        raise Qwen4PlanError("YASAKANI_VRAM_BUDGET_GAP_MIB must be an integer 0..4096")
+    return int(raw)
+
+
 def folder_meta(root: Path) -> dict:
     mf = root / "yasakani.json"
     if not mf.is_file():
@@ -309,6 +328,7 @@ def plan(info: dict, args, det=None):
     from . import qwen4_gpu_plan as qplan
 
     h = _hooks()
+    budget = vram_budget_mib(args)
     cur_ple_mode = _resolve("_qwen4_ple_mode", ple_mode)(args)
     cur_kv_mode = _resolve("_qwen4_kv_mode", kv_mode)(args)
     loop_passes, _, _, _ = _resolve("_qwen4_loop_options", loop_options)(args, allow_env=(getattr(args, "cmd", None) != "info"))
@@ -327,6 +347,24 @@ def plan(info: dict, args, det=None):
     df_key = _resolve("_qwen4_drafter_key", drafter_key)(info["draft"])
     cur_draft_policy = _resolve("_qwen4_draft_policy", draft_policy)(args)
     df_name = info["draft"].name if info.get("draft") is not None else df_key
+    host_request = getattr(args, "host_expert_layers", "off")
+    measured_free = vram_free
+    capped = bool(budget and measured_free is not None and budget < measured_free)
+    if budget and os.environ.get("YASAKANI_VRAM_BUDGET_STRICT") == "1" and not capped:
+        raise qplan.Qwen4PlanError(
+            f"VRAM budget strict: capped=no (budget {budget} MiB, measured free {measured_free} MiB); "
+            "comparable runs require measured free VRAM above the budget")
+    cuda_gap = None
+    if capped:
+        # A fixed adjustment INSIDE the cap makes runs independent of real CUDA gap jitter.
+        cuda_gap = _vram_budget_gap_mib()
+    elif host_request == "auto" and "YSKN_Q4_HOST_EXPERT_LAYERS" not in os.environ and g is not None and vram_free is not None:
+        # Without an actual cap, retain the real nvidia-smi/CUDA difference.
+        cuda_free = qplan.cuda_free_mib(g)
+        if cuda_free is not None:
+            cuda_gap = max(0, int(vram_free) - int(cuda_free))
+    if budget and vram_free is not None:
+        vram_free = min(vram_free, budget)
     cur_plan = qplan.plan_qwen4_auto_draft(
         cli_draft=cur_draft_policy,
         draft_name=df_name,
@@ -343,7 +381,21 @@ def plan(info: dict, args, det=None):
         available_ple_files=avail_ple,
         gpu=g,
         loop_passes=loop_passes,
+        weights_path=weights,
+        host_expert_layers=host_request,
+        _host_expert_ctx_cap=info["max_ctx"],
+        host_expert_cuda_gap_mib=cuda_gap,
+        expert_cache=getattr(args, "expert_cache", "off"),
     )
+    if budget and measured_free is not None:
+        gap_source = "constant" if capped else ("measured" if cuda_gap is not None else "default")
+        gap = cuda_gap if cuda_gap is not None else qplan.GAP_MIB
+        if capped:
+            cur_plan.notes[:] = [f"host expert layers: using {gap} MiB nvidia-smi/CUDA gap (VRAM budget constant)"
+                                 if n.startswith("host expert layers: CUDA reports") else n for n in cur_plan.notes]
+        cur_plan.notes.append(
+            f"VRAM budget: {budget} MiB (measured free {measured_free} MiB, "
+            f"capped={'yes' if capped else 'no'}, gap {gap} MiB {gap_source})")
     if req_ctx is None and info["max_ctx"] > 0 and cur_plan.max_ctx > info["max_ctx"]:
         old_c_mib = qplan.cache_vram_mib(cur_plan.max_ctx, kv_mode=cur_plan.kv_mode, loop_passes=cur_plan.loop_passes)
         new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=cur_plan.kv_mode, loop_passes=cur_plan.loop_passes)
@@ -357,8 +409,16 @@ def plan(info: dict, args, det=None):
     return cur_plan, cur_ple_mode, cur_kv_mode, det
 
 
+def _is_vram_load_oom(ex: Exception) -> bool:
+    """True for a device-memory shortage while the engine loads; a failed pinned host allocation
+    (``cudaHostAlloc``) also says "out of memory", and more expert layers in host RAM would make that worse."""
+    msg = str(ex).lower()
+    return "out of memory" in msg and "cudahostalloc" not in msg
+
+
 def open_stack(args, *, warm: bool = True):
-    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4NativeLib
+    from . import qwen4_gpu_plan as qplan
+    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4Error, Qwen4NativeLib
     from .qwen4_runner import Qwen4Runner, qwen4_loop_env_scope
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
@@ -479,25 +539,92 @@ def open_stack(args, *, warm: bool = True):
         if opencc_conv is not None:
             opencc_conv.close()
         raise YasakaniError("this Qwen4 engine library does not support --suppress-tokens (yskn_q4_set_suppress)")
+    engine_env = dict(loop_env)
+    host_key = "YSKN_Q4_HOST_EXPERT_LAYERS"
+    retry_host = getattr(args, "host_expert_layers", "off") == "auto" and host_key not in os.environ
+    strict_budget = bool(vram_budget_mib(args) and os.environ.get("YASAKANI_VRAM_BUDGET_STRICT") == "1")
+    if host_key not in os.environ:
+        host_value = cur_plan.to_env().get(host_key)
+        if host_value is not None:
+            engine_env[host_key] = host_value
+    cache_key = "YSKN_Q4_EXPERT_CACHE_SLOTS"
+    if cache_key not in os.environ:
+        cache_value = cur_plan.to_env().get(cache_key)
+        if cache_value is not None:
+            engine_env[cache_key] = cache_value
+    host_n = cur_plan.host_expert_layers
+    host_mib = cur_plan.host_expert_mib
+    tried_host_layers = []
+    layer_bytes = None
     try:
-        with qwen4_loop_env_scope(loop_env, clear_when_off=(loop_passes <= 1)):
-            eng = Qwen4Engine(
-                info["weights"],
-                ple_path,
-                max_ctx=cur_plan.max_ctx,
-                device=device,
-                kv_mode=cur_plan.kv_mode,
-                ple_mode=cur_plan.ple_mode,
-                draft_path=active_draft,
-                draft_mode=cur_plan.draft_mode_code,
-                use_graph=True,
-                dll=q4_dll,
-            )
+        while True:
+            tried_host_layers.append(host_n)
+            try:
+                with qwen4_loop_env_scope(engine_env, clear_when_off=(loop_passes <= 1)):
+                    eng = Qwen4Engine(
+                        info["weights"],
+                        ple_path,
+                        max_ctx=cur_plan.max_ctx,
+                        device=device,
+                        kv_mode=cur_plan.kv_mode,
+                        ple_mode=cur_plan.ple_mode,
+                        draft_path=active_draft,
+                        draft_mode=cur_plan.draft_mode_code,
+                        use_graph=True,
+                        dll=q4_dll,
+                    )
+                break
+            except Qwen4Error as ex:
+                if strict_budget and _is_vram_load_oom(ex):
+                    raise Qwen4Error(f"{ex} (VRAM budget strict: OOM; retries disabled to keep the planned layers)") from ex
+                if (not retry_host or not _is_vram_load_oom(ex)
+                        or len(tried_host_layers) > qplan.HOST_EXPERT_RETRIES or host_n >= 40):
+                    if retry_host:
+                        tried = ", ".join(str(n) for n in tried_host_layers)
+                        try:
+                            ex.args = (f"{ex} (tried host expert layers: {tried})",) + ex.args[1:]
+                        except (AttributeError, TypeError):
+                            pass  # Preserve the last error even if its message is read-only.
+                    raise
+                if layer_bytes is None:
+                    layer_bytes = qplan._host_expert_layer_bytes(info["weights"])
+                # Keep the original (possibly budget-capped) plan: retries only offload more bytes,
+                # never replace its effective free VRAM with a fresh, uncapped nominal estimate.
+                next_n = host_n
+                extra_bytes = 0
+                while next_n < 40 and extra_bytes < qplan.RETRY_STEP_MIB * qplan.MIB:
+                    next_n += 1
+                    extra_bytes += layer_bytes[40 - next_n]
+                next_mib = sum(layer_bytes[40 - next_n:]) / qplan.MIB
+                pinned_mib = next_mib + (cur_plan.ple.ple_host_gib * 1024 if cur_plan.ple.pinned else 0.0)
+                ram = qplan.detect_host_ram()
+                available_mib = ram.available_mib if ram is not None else None
+                required_mib = pinned_mib + 2048
+                if available_mib is None:
+                    raise YasakaniError(
+                        f"cannot retry host expert layers: needs {required_mib:.1f} MiB of host RAM "
+                        "including 2048 MiB headroom; available RAM and shortfall unknown"
+                    ) from ex
+                if required_mib > available_mib:
+                    raise YasakaniError(
+                        f"cannot retry host expert layers: needs {required_mib:.1f} MiB of host RAM "
+                        f"including 2048 MiB headroom, {available_mib:.1f} available; "
+                        f"short by {required_mib - available_mib:.1f} MiB"
+                    ) from ex
+                h.say(
+                    f"note: load ran out of VRAM with {host_n} host expert layers; retrying with {next_n} "
+                    f"({next_mib:.1f} MiB of expert codes in host RAM)"
+                )
+                host_n, host_mib = next_n, next_mib
+                engine_env[host_key] = str(host_n)
     except BaseException:
         if opencc_conv is not None:
             opencc_conv.close()
         raise
     attach_close_cleanup(eng, opencc_conv)
+    if len(tried_host_layers) > 1:
+        cur_plan.host_expert_layers = host_n
+        cur_plan.host_expert_mib = host_mib
     if loop_passes > 1 and not getattr(eng, "supports_loop", False):
         try:
             eng.close()
@@ -627,14 +754,23 @@ def cmd_info(args) -> int:
             try:
                 cur_plan, _, _, _ = _resolve("_qwen4_plan", plan)(info, args)
                 print("  plan       %s" % cur_plan.summary())
+                for line in cur_plan.notes:
+                    print("  note       %s" % line)
             except qplan.Qwen4PlanError as ex:
                 print("  plan       NOTE: %s" % ex)
+                if vram_budget_mib(args) and os.environ.get("YASAKANI_VRAM_BUDGET_STRICT") == "1":
+                    print("  plan       PROBLEM: VRAM budget strict: no idle replanning after a planning error")
+                    return False
                 if _found:
                     totals = [getattr(g, "total_mib", None) for g in _found if getattr(g, "total_mib", None)]
                     if totals:
                         tot_mib = min(totals)
                         try:
                             nom_free = int(round(tot_mib * 0.94))
+                            budget = vram_budget_mib(args)
+                            nom_gap = _vram_budget_gap_mib() if budget and budget < nom_free else None
+                            if budget:
+                                nom_free = min(nom_free, budget)
                             w_path = info.get("weights")
                             w_bytes = w_path.stat().st_size if (w_path is not None and w_path.is_file()) else None
                             avail_ple = [p.name for p in info["ple_by_suffix"].values()] or None
@@ -643,6 +779,7 @@ def cmd_info(args) -> int:
                                 draft_name=info["draft"].name if info.get("draft") is not None else "off",
                                 vram_total_mib=tot_mib,
                                 vram_free_mib=nom_free,
+                                host_expert_cuda_gap_mib=nom_gap,
                                 profile=info["profile"],
                                 weights_bytes=w_bytes,
                                 max_ctx=getattr(args, "max_ctx", None),

@@ -165,6 +165,17 @@ TIGHT_12GB_OVERHEAD_MIB = _Q4_PROJ["TIGHT_12GB_OVERHEAD_MIB"]
 VRAM_MARGIN_MIB = _Q4_PROJ["VRAM_MARGIN_MIB"]
 TIGHT_16GB_MARGIN_MIB = _Q4_PROJ["TIGHT_16GB_MARGIN_MIB"]
 TIGHT_12GB_MARGIN_MIB = _Q4_PROJ["TIGHT_12GB_MARGIN_MIB"]
+GAP_MIB = _Q4_PROJ["HOST_EXPERT_CUDA_GAP_MIB"]
+SAFETY_MIB = _Q4_PROJ["HOST_EXPERT_SAFETY_MIB"]
+RETRY_STEP_MIB = _Q4_PROJ["HOST_EXPERT_RETRY_STEP_MIB"]
+HOST_EXPERT_RETRIES = _Q4_PROJ["HOST_EXPERT_RETRIES"]
+# --expert-cache auto (experimental, decode only): move this many MORE expert layers to host RAM and use the VRAM they free as
+# slots of a VRAM cache of host-resident experts (same VRAM as without the cache).  Two layers measured best on an RTX 3060 12 GB:
+# with 4 host layers needed, 6 layers + 512 slots beat 4 layers on all 16 fresh 4K-token conversations counting the prompt
+# (decode 81.8 vs 71.0 tok/s, prompt ~5 % slower); 8 + 1024 decoded slightly faster but read prompts 12 % slower.
+EXPERT_CACHE_EXTRA_LAYERS = 2
+EXPERT_CACHE_MIN_SLOTS = 16
+EXPERT_CACHE_MAX_SLOTS = 65536
 LINUX_16GB_EXTRA_MARGIN_MIB = _Q4_PROJ["LINUX_16GB_EXTRA_MARGIN_MIB"]
 
 # Optional resident add-on footprints (GiB, measured on RTX 5090 v12c)
@@ -262,6 +273,96 @@ def resolve_profile_code(name: str) -> str:
 def detect_host_ram() -> Optional[HostRamInfo]:
     """Detect total and available Host RAM without external packages (Windows + Linux/POSIX)."""
     return _rp_detect_host_ram_os()
+
+
+# ---- Free VRAM as CUDA sees it (for --host-expert-layers auto) -------------------------------------------------------
+_CUDA_FREE_PROBE = r"""
+import ctypes, sys
+uuid = sys.argv[1].strip().lower()
+try:
+    c = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+except OSError:
+    sys.exit(2)
+n = ctypes.c_int(0)
+if c.cuInit(0) != 0 or c.cuDeviceGetCount(ctypes.byref(n)) != 0:
+    sys.exit(3)
+for i in range(n.value):
+    dev = ctypes.c_int(0)
+    raw = (ctypes.c_ubyte * 16)()
+    if c.cuDeviceGet(ctypes.byref(dev), i) != 0 or c.cuDeviceGetUuid(raw, dev) != 0:
+        continue
+    h = bytes(raw).hex()
+    if "gpu-%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:]) != uuid:
+        continue
+    ctx = ctypes.c_void_p()
+    free = ctypes.c_size_t(0)
+    total = ctypes.c_size_t(0)
+    if c.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) != 0 or c.cuCtxSetCurrent(ctx) != 0:
+        sys.exit(4)
+    ok = c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)) == 0
+    c.cuDevicePrimaryCtxRelease(dev)
+    if ok:
+        print("%d %d" % (free.value // 1048576, total.value // 1048576))
+        sys.exit(0)
+    sys.exit(5)
+sys.exit(6)
+"""
+
+
+def _cuda_free_probe_once(uuid: str, timeout_s: float) -> Optional[Tuple[int, int]]:
+    import subprocess
+    import sys
+
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", _CUDA_FREE_PROBE, uuid],
+            capture_output=True, timeout=timeout_s, check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if out.returncode != 0:
+        return None
+    lines = (out.stdout or b"").strip().splitlines()
+    if len(lines) != 1:
+        return None
+    parts = lines[0].split()
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return None
+    return int(parts[0]), int(parts[1])
+
+
+def cuda_free_mib(gpu: Any, *, timeout_s: float = 30.0) -> Optional[int]:
+    """Free VRAM in MiB of ``gpu`` as CUDA reports it, or None if it cannot be measured reliably.
+
+    Runs in a short child process (the CUDA driver API, the device matched by the nvidia-smi UUID) so that CUDA is not initialised in
+    this process before ``CUDA_VISIBLE_DEVICES`` / ``CUDA_DEVICE_ORDER`` are final.  Only a whole NVIDIA GPU with a ``GPU-`` UUID is
+    probed (not MIG, ROCm or Vulkan), and not from a frozen executable (``sys.executable -c`` would relaunch the application).  The
+    total CUDA reports must be within 1 GiB below nvidia-smi's (the driver's reserve; same device); if CUDA reports over 1 GiB less free memory than
+    nvidia-smi, both are read once more and the second CUDA reading is used only if it agrees with the first within 64 MiB.
+    """
+    import sys
+
+    uuid = str(getattr(gpu, "uuid", "") or "")
+    if not uuid.upper().startswith("GPU-") or getattr(sys, "frozen", False):
+        return None
+    if getattr(gpu, "is_rocm", False) or getattr(gpu, "is_vulkan", False):
+        return None
+    first = _cuda_free_probe_once(uuid, timeout_s)
+    if first is None:
+        return None
+    free, total = first
+    smi_total = getattr(gpu, "total_mib", None)
+    # CUDA's total leaves out what the driver reserves (361 MiB on an RTX 3060 12 GB, reported by nvidia-smi as memory.reserved);
+    # another device (or a MIG slice) differs by far more.
+    if isinstance(smi_total, int) and not (smi_total - 1024 <= total <= smi_total):
+        return None
+    smi_free = getattr(gpu, "free_mib", None)
+    if isinstance(smi_free, int) and smi_free - free > 1024:
+        again = _cuda_free_probe_once(uuid, timeout_s)
+        if again is None or abs(again[0] - free) > 64:
+            return None
+        free = again[0]
+    return free
 
 
 # ---- KV / State / PLE Calculation Helpers ---------------------------------------------------------------------------
@@ -491,6 +592,12 @@ class Qwen4AutoPlan:
     gpu_arch: Optional[str] = None
     loop_passes: int = 1
     loop_extra_vram_mib: int = 0
+    host_expert_layers: int = 0
+    host_expert_mib: float = 0.0
+    host_expert_env_value: Optional[str] = None
+    expert_cache_slots: int = 0
+    expert_cache_mib: float = 0.0
+    expert_cache_env_value: Optional[str] = None
 
     @property
     def ple_mode(self) -> int:
@@ -522,6 +629,14 @@ class Qwen4AutoPlan:
             env["YSKN_Q4_TIGHT_12GB"] = "1"
         if self.loop_passes > 1:
             env["YSKN_LOOP_PASSES"] = str(self.loop_passes)
+        if self.host_expert_layers > 0:
+            env["YSKN_Q4_HOST_EXPERT_LAYERS"] = (
+                self.host_expert_env_value if self.host_expert_env_value is not None else str(self.host_expert_layers)
+            )
+        if self.expert_cache_env_value is not None:
+            env["YSKN_Q4_EXPERT_CACHE_SLOTS"] = self.expert_cache_env_value
+        elif self.expert_cache_slots > 0 and self.host_expert_layers > 0:
+            env["YSKN_Q4_EXPERT_CACHE_SLOTS"] = str(self.expert_cache_slots)
         return env
 
     def to_engine_kwargs(self) -> Dict[str, Any]:
@@ -550,7 +665,10 @@ class Qwen4AutoPlan:
         return (
             f"Qwen4-35B-A3B plan: {self.profile.code} ({self.weights_gib:.2f} GiB) | "
             f"ctx={ctx_k} ({self.max_ctx:,} tok, {self.kv_mode_name} {self.kv_bytes_per_tok} B/tok, "
-            f"cache={self.cache_gib:.3f} GiB) | VRAM={vram_part} | PLE={ram_part}{loop_part}"
+            f"cache={self.cache_gib:.3f} GiB) | VRAM={vram_part} | PLE={ram_part}{loop_part} | "
+            f"host expert layers: {self.host_expert_layers} ({self.host_expert_mib:.1f} MiB)"
+            + (f" | expert cache: {self.expert_cache_slots} slots ({self.expert_cache_mib:.1f} MiB VRAM, decode)"
+               if self.expert_cache_slots > 0 else "")
         )
 
 
@@ -748,6 +866,34 @@ def _choose_profile_and_ctx(
     return prof, ctx, prof.weights_mib, notes
 
 
+def _host_expert_layer_bytes(weights_path: Optional[str | os.PathLike[str]]) -> List[int]:
+    """Code bytes per physical layer, excluding scales and shared experts."""
+    try:
+        from .qwen4_pack import read_qwen4_header
+    except ImportError:
+        from qwen4_pack import read_qwen4_header
+    if weights_path is None:
+        raise Qwen4PlanError("--host-expert-layers requires a LNORD weights file (weights_path)")
+    try:
+        header = read_qwen4_header(weights_path)
+        tensors = {entry["name"]: entry for entry in header["tensors"]}
+        if not any(f"L{i}.moe.w13.lno" in tensors for i in range(40)):
+            raise ValueError("no moe.w13.lno tensors (LNORD required)")
+        sizes = []
+        for i in range(40):
+            size = 0
+            for kind in ("w13", "w2"):
+                name = f"L{i}.moe.{kind}.lno"
+                value = tensors[name]["bytes"]
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(f"invalid code bytes for {name}")
+                size += value
+            sizes.append(size)
+        return sizes
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        raise Qwen4PlanError(f"--host-expert-layers requires valid LNORD weights: {ex}") from ex
+
+
 def plan_qwen4(
     *,
     vram_total_mib: Optional[int] = None,
@@ -770,6 +916,12 @@ def plan_qwen4(
     environ: Optional[Mapping[str, str]] = None,
     gpu: Optional[Any] = None,
     loop_passes: int = 1,
+    weights_path: Optional[str | os.PathLike[str]] = None,
+    host_expert_layers: str | int = "off",
+    _host_expert_free_mib: Optional[float] = None,
+    _host_expert_ctx_cap: Optional[int] = None,
+    host_expert_cuda_gap_mib: Optional[float] = None,
+    expert_cache: str | int = "off",
 ) -> Qwen4AutoPlan:
     """Build a complete GPU VRAM + Host RAM deployment plan for Qwen4-35B-A3B.
 
@@ -785,6 +937,16 @@ def plan_qwen4(
         Optional explicit profile ``"P1" | "P2" | "P3" | "P4"``.
     weights_bytes:
         Optional actual ``.yq4`` file size in bytes (overrides nominal profile size).
+    weights_path, host_expert_layers:
+        LNORD container index and expert-code host offload policy: ``off`` (default),
+        ``auto``, or an integer ``0..40``. An existing ``YSKN_Q4_HOST_EXPERT_LAYERS``
+        takes precedence without inspecting the file or budgeting host RAM.
+        Context/profile selection remains unchanged and runs before host offload.
+    expert_cache:
+        Experimental VRAM cache of host-resident experts for decode: ``off`` (default), ``auto``
+        (``EXPERT_CACHE_EXTRA_LAYERS`` more layers to host RAM, their VRAM becomes slots), or a slot count
+        ``16..65536`` (its VRAM is added to the deficit that ``host_expert_layers=auto`` covers).  Needs host
+        expert layers; an existing ``YSKN_Q4_EXPERT_CACHE_SLOTS`` takes precedence.
     max_ctx:
         Optional explicit context length override (``--max-ctx``).
     kv_mode:
@@ -807,6 +969,26 @@ def plan_qwen4(
         Looped-Qwen4 Core passes ``1..8`` (1 = disabled, 2 = 56L, 3 = 72L).
         Values ``<= 1`` leave all calculations 100% identical to standard Qwen4.
     """
+    env = os.environ if environ is None else environ
+    host_env_value = env.get("YSKN_Q4_HOST_EXPERT_LAYERS")
+    host_request = host_expert_layers
+    if host_env_value is None and host_request not in ("off", "auto"):
+        if (isinstance(host_request, bool) or not isinstance(host_request, (str, int))
+                or not str(host_request).isascii() or not str(host_request).isdecimal()
+                or not 0 <= int(host_request) <= 40):
+            raise Qwen4PlanError("--host-expert-layers must be auto, off, or an integer 0..40")
+        host_request = int(host_request)
+    cache_env_value = env.get("YSKN_Q4_EXPERT_CACHE_SLOTS")
+    cache_request: str | int = expert_cache
+    if cache_env_value is None and cache_request not in ("off", "auto"):
+        if (isinstance(cache_request, bool) or not isinstance(cache_request, (str, int))
+                or not str(cache_request).isascii() or not str(cache_request).isdecimal()
+                or not EXPERT_CACHE_MIN_SLOTS <= int(cache_request) <= EXPERT_CACHE_MAX_SLOTS):
+            raise Qwen4PlanError(
+                f"--expert-cache must be auto, off, or a slot count {EXPERT_CACHE_MIN_SLOTS}..{EXPERT_CACHE_MAX_SLOTS}")
+        cache_request = int(cache_request)
+    if cache_env_value is None and cache_request != "off" and host_env_value is None and host_request == "off":
+        raise Qwen4PlanError("--expert-cache needs --host-expert-layers (auto or N): it caches host-resident experts")
     if max_ctx is not None:
         if isinstance(max_ctx, bool) or int(max_ctx) <= 0:
             raise ValueError(f"max_ctx must be a positive integer, got {max_ctx!r}")
@@ -887,6 +1069,8 @@ def plan_qwen4(
         notes.append("note: GPU VRAM could not be queried; using conservative default context.")
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
     else:
+        # Keep the original selection/error policy. In particular, do
+        # not invent a new context if the original selector cannot fit min_ctx.
         prof, chosen_ctx, w_mib, vram_notes = _choose_profile_and_ctx(
             float(vram_free_mib),
             vram_total_mib,
@@ -906,6 +1090,11 @@ def plan_qwen4(
         notes.extend(vram_notes)
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
 
+    # Apply the CLI's existing manifest limit before calculating the minimum N.
+    # Do not feed it into the original profile/context selection policy.
+    if (host_env_value is None and host_request != "off" and max_ctx is None
+            and _host_expert_ctx_cap is not None and _host_expert_ctx_cap > 0):
+        chosen_ctx = min(chosen_ctx, _host_expert_ctx_cap)
     c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n)
     a_mib = addon_vram_mib(
         drafter=drafter,
@@ -917,6 +1106,87 @@ def plan_qwen4(
     alloc_mib = w_mib + c_mib + a_mib + overhead_mib + loop_fix_mib
     fixed_state_total_mib = FIXED_GDN_PLE_MIB + (loop_n - 1) * LOOP_FIXED_STATE_PER_EXTRA_MIB
     extra_vram_mib = int(round(loop_extra_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n))) if loop_n > 1 else 0
+
+    host_n = 0
+    host_mib = 0.0
+    cache_slots = 0
+    cache_mib = 0.0
+    if cache_env_value is not None:
+        notes.append(f"expert cache: {cache_env_value} slots (from environment)")
+    if host_env_value is not None:
+        # Preserve the raw value for the engine; do not inspect weights or budget RAM.
+        notes.append(f"host expert layers: {host_env_value} (from environment)")
+        try:
+            host_n = int(host_env_value)
+        except ValueError:
+            pass
+    elif host_request != "off":
+        layer_bytes = _host_expert_layer_bytes(weights_path)
+        if host_request == "auto":
+            _, required_free_mib = estimate_total_vram_mib(
+                w_mib, chosen_ctx, kv_mode=kv_code, drafter=drafter, vision=resident_vision,
+                total_vram_mib=vram_total_mib, os_name=os_name, loop_passes=loop_n,
+            )
+            host_free_mib = vram_free_mib if _host_expert_free_mib is None else _host_expert_free_mib
+            if host_free_mib is None:
+                raise Qwen4PlanError("--host-expert-layers auto requires known free GPU VRAM")
+            gap_mib = GAP_MIB if host_expert_cuda_gap_mib is None else max(0.0, float(host_expert_cuda_gap_mib))
+            if host_expert_cuda_gap_mib is not None:
+                notes.append(
+                    f"host expert layers: CUDA reports {gap_mib:.0f} MiB less free VRAM than nvidia-smi on this GPU (measured)"
+                )
+            deficit_mib = required_free_mib - (host_free_mib - gap_mib) + SAFETY_MIB
+            if cache_env_value is None and isinstance(cache_request, int):
+                # An explicit slot count costs VRAM: cover it with more host layers (slot = the largest expert).
+                deficit_mib += cache_request * max(layer_bytes) / 256 / MIB
+            while host_mib < deficit_mib and host_n < 40:
+                host_n += 1
+                host_mib += layer_bytes[40 - host_n] / MIB
+            if host_mib < deficit_mib:
+                raise Qwen4PlanError(
+                    f"host expert deficit {deficit_mib:.1f} MiB for context {chosen_ctx} "
+                    f"cannot be covered by 40 layers ({host_mib:.1f} MiB)"
+                )
+        else:
+            host_n = int(host_request)
+            host_mib = sum(layer_bytes[40 - host_n:]) / MIB
+        if cache_env_value is None and cache_request == "auto" and 0 < host_n < 40:
+            # Same VRAM: EXPERT_CACHE_EXTRA_LAYERS more layers go to host RAM and their codes' VRAM becomes slots.
+            extra = min(EXPERT_CACHE_EXTRA_LAYERS, 40 - host_n)
+            freed = sum(layer_bytes[40 - host_n - extra:40 - host_n])
+            host_n += extra
+            host_mib += freed / MIB
+            slot_bytes = max(layer_bytes[40 - host_n:]) / 256  # one slot holds the largest cached expert
+            cache_slots = int(freed // slot_bytes)
+            if cache_slots >= EXPERT_CACHE_MIN_SLOTS:
+                cache_slots = min(cache_slots, EXPERT_CACHE_MAX_SLOTS)
+                cache_mib = cache_slots * slot_bytes / MIB
+                notes.append(f"expert cache: {extra} more expert layers in host RAM, their VRAM holds {cache_slots} "
+                             f"cached experts for decode (experimental)")
+            else:
+                cache_slots = 0
+        elif cache_env_value is None and isinstance(cache_request, int) and host_n > 0:
+            cache_slots = min(cache_request, host_n * 256)  # no more slots than cached experts
+            if cache_slots < cache_request:
+                notes.append(f"expert cache: {cache_slots} slots, all the experts of the {host_n} host layers "
+                             f"({cache_request} asked)")
+            cache_mib = cache_slots * max(layer_bytes[40 - host_n:]) / 256 / MIB
+        if host_n > 0:
+            pinned_mib = host_mib + (ple_plan.ple_host_gib * 1024 if ple_plan.pinned else 0.0)
+            if ram_avail_mib is None or pinned_mib + 2048 > ram_avail_mib:
+                available = f"{ram_avail_mib:.1f}" if ram_avail_mib is not None else "unknown"
+                raise Qwen4PlanError(
+                    f"needs {pinned_mib:.1f} MiB of pinned host RAM, {available} available"
+                )
+            notes = [note for note in notes if "trying anyway" not in note]
+    if host_env_value is not None and cache_env_value is None and isinstance(cache_request, int) and host_n > 0:
+        # Host layers fixed by YSKN_Q4_HOST_EXPERT_LAYERS: the slots are not budgeted (as with the layers themselves).
+        cache_slots = min(cache_request, host_n * 256)
+        cache_mib = cache_slots * 0.875
+    if cache_env_value is None and cache_request != "off" and host_n == 0:
+        notes.append("expert cache: off (no expert layers in host RAM)")
+    elif cache_env_value is None and cache_request == "auto" and host_env_value is not None:
+        notes.append("expert cache: auto is off when YSKN_Q4_HOST_EXPERT_LAYERS fixes the layers (set a slot count)")
 
     return Qwen4AutoPlan(
         profile=prof,
@@ -944,6 +1214,12 @@ def plan_qwen4(
         gpu_arch=gpu_arch,
         loop_passes=loop_n,
         loop_extra_vram_mib=extra_vram_mib,
+        host_expert_layers=host_n,
+        host_expert_mib=host_mib,
+        host_expert_env_value=host_env_value,
+        expert_cache_slots=cache_slots,
+        expert_cache_mib=cache_mib,
+        expert_cache_env_value=cache_env_value,
     )
 
 
@@ -971,6 +1247,11 @@ def plan_qwen4_auto_draft(
     environ: Optional[Mapping[str, str]] = None,
     gpu: Optional[Any] = None,
     loop_passes: int = 1,
+    weights_path: Optional[str | os.PathLike[str]] = None,
+    host_expert_layers: str | int = "off",
+    _host_expert_ctx_cap: Optional[int] = None,
+    host_expert_cuda_gap_mib: Optional[float] = None,
+    expert_cache: str | int = "off",
 ) -> Qwen4AutoPlan:
     """Plan Qwen4 VRAM/RAM while protecting 12/16 GB GPUs against auto-DFlash2 shared-memory spill.
 
@@ -1006,6 +1287,11 @@ def plan_qwen4_auto_draft(
         device=device,
         environ=environ,
         loop_passes=loop_passes,
+        weights_path=weights_path,
+        host_expert_layers=host_expert_layers,
+        _host_expert_ctx_cap=_host_expert_ctx_cap,
+        host_expert_cuda_gap_mib=host_expert_cuda_gap_mib,
+        expert_cache=expert_cache,
     )
 
     if policy == "off" or d_norm in ("off", "none", ""):
@@ -1042,6 +1328,9 @@ def plan_qwen4_auto_draft(
     if eff_free is None and eff_total is not None:
         eff_free = int(round(eff_total * 0.94))
 
+    # The auto-drafter cushion is not a measurement of free VRAM. Host experts use
+    # the real free budget, while profile/context selection keeps the original one.
+    common_kw["_host_expert_free_mib"] = eff_free
     df_label = draft_name or drafter
     vision_on = (
         vision

@@ -67,6 +67,43 @@ inline bool lno_evict_m8_enabled() {
   return cached != 0;
 }
 
+// Tile64 is opt-in and CUDA SM80+ only; keep the legacy dispatch untouched otherwise.
+// YSKN_Q4_PF_TILE64 (read once): unset/0 = 32-pair slices (default); 1 = 64-pair slices on every layer; host = only on layers
+// whose experts are in host RAM (measured: faster there, slower on VRAM-resident layers of a 24 GB card). Any other value = off.
+enum class LnoTile64Mode { Off, All, Host };
+
+inline LnoTile64Mode lno_prefill_tile64_mode_env() {
+  static const LnoTile64Mode mode = [] {
+    const char* v = std::getenv("YSKN_Q4_PF_TILE64");
+    if (v && std::strcmp(v, "1") == 0) return LnoTile64Mode::All;
+    if (v && std::strcmp(v, "host") == 0) return LnoTile64Mode::Host;
+    return LnoTile64Mode::Off;
+  }();
+  return mode;
+}
+
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+template <int K, bool IsW2>
+__global__ void k_q4_moe_lnord_prefill_tile64(
+    const uint4* __restrict__, const uint4* const* __restrict__, const uint16_t* __restrict__, int, const float* __restrict__,
+    const float* __restrict__, int32_t* __restrict__, const int32_t* __restrict__, const int32_t* __restrict__,
+    const int32_t* __restrict__, const int32_t* __restrict__, const int8_t* __restrict__, const float* __restrict__,
+    float* __restrict__);
+#endif
+
+// Uses tile64 for this layer only if the mode asks for it and the loaded image really runs the SM80 body of the tile64 kernel
+// (q4_runtime_has_sm80 also rejects a PTX older than 8.0, where the body is compiled out).
+inline bool lno_prefill_use_tile64(bool experts_in_host) {
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+  const LnoTile64Mode mode = lno_prefill_tile64_mode_env();
+  if (mode == LnoTile64Mode::Off || (mode == LnoTile64Mode::Host && !experts_in_host)) return false;
+  return q4_runtime_has_sm80(k_q4_moe_lnord_prefill_tile64<8, false>);
+#else
+  (void)experts_in_host;
+  return false;
+#endif
+}
+
 // ---- Portable load / PDL / bit-op wrappers (zero PTX on Q4_NO_PTX; zero sm_90+ on Q4_FORCE_SM70) ----
 __device__ __forceinline__ float lb_warp_sum(float v) {
 #if Q4_NO_PTX || Q4_FORCE_SM70
@@ -609,6 +646,52 @@ k_lno_group_scan(const int32_t* __restrict__ d_cnt, int32_t* __restrict__ gcount
   }
 }
 
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+// Same prefix sums and metadata layout as the legacy scan, with never more slices.
+__global__ void __launch_bounds__(256)
+k_lno_group_scan_tile64(const int32_t* __restrict__ d_cnt, int32_t* __restrict__ gcount,
+                        int32_t* __restrict__ gexp, int32_t* __restrict__ goff, int32_t* __restrict__ d_wpos,
+                        int32_t* __restrict__ slice_meta, int32_t* __restrict__ slice_e,
+                        int32_t* __restrict__ slice_g0, int32_t* __restrict__ slice_ng) {
+  __shared__ int32_t s_poff[8], s_eoff[8], s_soff[8];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int32_t cnt = d_cnt[tid], act = (cnt > 0) ? 1 : 0;
+  const int32_t ns  = (cnt + 63) >> 6;
+  int32_t pin = cnt, ein = act, sin = ns;
+  #pragma unroll
+  for (int off = 1; off <= 16; off <<= 1) {
+    const int32_t up = __shfl_up_sync(0xffffffffu, pin, off);
+    const int32_t ue = __shfl_up_sync(0xffffffffu, ein, off);
+    const int32_t us = __shfl_up_sync(0xffffffffu, sin, off);
+    if (lane >= off) { pin += up; ein += ue; sin += us; }
+  }
+  if (lane == 31) { s_poff[warp] = pin; s_eoff[warp] = ein; s_soff[warp] = sin; }
+  __syncthreads();
+  int32_t pbase = 0, ebase = 0, sbase = 0;
+  #pragma unroll
+  for (int w = 0; w < 8; ++w) if (w < warp) { pbase += s_poff[w]; ebase += s_eoff[w]; sbase += s_soff[w]; }
+  const int32_t p0 = pbase + (pin - cnt), e0 = ebase + (ein - act), s0 = sbase + (sin - ns);
+  d_wpos[tid] = p0;
+  if (act) {
+    gexp[e0] = tid;
+    goff[e0] = p0;
+    for (int k = 0; k < ns; ++k) {
+      const int off = k * 64;
+      slice_e[s0 + k]  = tid;
+      slice_g0[s0 + k] = p0 + off;
+      slice_ng[s0 + k] = min(64, cnt - off);
+    }
+  }
+  if (tid == 255) {
+    const int32_t u = ebase + ein;
+    goff[u] = pbase + pin;
+    *gcount = u;
+    slice_meta[0] = sbase + sin;
+    slice_meta[1] = slice_meta[2] = slice_meta[3] = 0;
+  }
+}
+#endif
+
 #if defined(YSKN_HIP_RDNA4)
 // Hot-expert-first SLICE=64 / multi-slice (up to 256 pairs/task) grouping scan for RDNA 4 K=8 prefill.
 // Cold experts (cnt <= 64) get 1 NT-loaded 64-pair task; hot experts (cnt > 64) run FIRST in 1..N cached tasks.
@@ -1056,7 +1139,7 @@ k_q4_moe_lnord_grouped(
 template <int K>
 __global__ void __launch_bounds__(128, 4)
 k_q4_moe_lnord_prefill_w13(
-    const uint4* __restrict__ lno_all,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
     const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     int32_t* __restrict__ slice_meta,
@@ -1136,8 +1219,8 @@ k_q4_moe_lnord_prefill_w13(
     }
     __syncthreads();
 
-    const uint4* sp = lno_all + static_cast<size_t>(e) * e_lno_stride
-                              + static_cast<size_t>(tile) * 8 * NU * 32 + lane;
+    const uint4* e_base = (eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_lno_stride);
+    const uint4* sp = e_base + static_cast<size_t>(tile) * 8 * NU * 32 + lane;
 #if defined(YSKN_HIP_RDNA4)
     if constexpr (K == 8) {
       const int r    = lane & 15;
@@ -1148,8 +1231,7 @@ k_q4_moe_lnord_prefill_w13(
       const int pl1  = pl0 + 1;
       const bool has_hi = (ng > 16);
 
-      const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_lno_stride
-                                    + static_cast<size_t>(tile) * 8 * 128;
+      const uint4* sp_blk = e_base + static_cast<size_t>(tile) * 8 * 128;
       auto load_blk = [&](const uint4* bp, uint4 (&dst)[4]) {
         dst[0] = lno_ldcs_u4(bp + u_off + 0  + pl0);
         dst[1] = lno_ldcs_u4(bp + u_off + 32 + pl0);
@@ -1616,7 +1698,7 @@ k_q4_moe_lnord_prefill_w13(
 template <int K>
 __global__ void __launch_bounds__(128, Q4_HAS_SM80 ? 4 : 3)
 k_q4_moe_lnord_prefill_w2(
-    const uint4* __restrict__ lno_all,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
     const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     const float* __restrict__ ew,        // [T*8]
@@ -1697,8 +1779,8 @@ k_q4_moe_lnord_prefill_w2(
     }
     __syncthreads();
 
-    const uint4* sp = lno_all + static_cast<size_t>(e) * e_lno_stride
-                              + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
+    const uint4* e_base = (eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_lno_stride);
+    const uint4* sp = e_base + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
 #if defined(YSKN_HIP_RDNA4)
     if constexpr (K == 8) {
       const int r    = lane & 15;
@@ -1709,8 +1791,7 @@ k_q4_moe_lnord_prefill_w2(
       const int pl1  = pl0 + 1;
       const bool has_hi = (ng > 16);
 
-      const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_lno_stride
-                                    + static_cast<size_t>(tile) * 2 * 128;
+      const uint4* sp_blk = e_base + static_cast<size_t>(tile) * 2 * 128;
       auto load_blk = [&](const uint4* bp, uint4 (&dst)[4]) {
         dst[0] = lno_ldcs_u4(bp + u_off + 0  + pl0);
         dst[1] = lno_ldcs_u4(bp + u_off + 32 + pl0);
@@ -2098,6 +2179,205 @@ k_q4_moe_lnord_prefill_w2(
 #endif
   }
 }
+
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+// Separate opt-in kernel: eight independent MMA blocks, with only one live B fragment.
+// Three-CTA launch bounds allow the extra accumulators without constraining the legacy kernels.
+template <int K, bool IsW2>
+__global__ void __launch_bounds__(128, 3)
+k_q4_moe_lnord_prefill_tile64(
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
+    const uint16_t* __restrict__ lut8_all, int lut_stride,
+    const float* __restrict__ tau_all, const float* __restrict__ ew,
+    int32_t* __restrict__ slice_meta,
+    const int32_t* __restrict__ slice_e,
+    const int32_t* __restrict__ slice_g0,
+    const int32_t* __restrict__ slice_ng,
+    const int32_t* __restrict__ gpairs,
+    const int8_t* __restrict__ qx, const float* __restrict__ alpha,
+    float* __restrict__ out) {
+#if Q4_HAS_SM80
+  constexpr int NU = K / 2;
+  constexpr int T_C = 12 - K;
+  constexpr unsigned TM = (1u << T_C) - 1u;
+  constexpr int N_DIM = IsW2 ? 2048 : 1024;
+  constexpr int X_DIM = IsW2 ? 512 : 2048;
+  constexpr int NTILES = N_DIM / 16;
+  constexpr int GROUPS = NTILES / 4;
+  constexpr int NB = 8;
+  constexpr int BI = X_DIM / 256;
+  constexpr size_t e_lno_stride = static_cast<size_t>(NTILES) * BI * NU * 32;
+
+  __shared__ __align__(16) uint16_t s_lut[4096];
+  __shared__ int32_t s_pair[64];
+  __shared__ int32_t s_row[IsW2 ? 1 : 64];
+  __shared__ float s_alpha[IsW2 ? 64 : 1];
+  __shared__ float s_ew[IsW2 ? 64 : 1];
+  __shared__ int32_t s_task;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gi = lane >> 2;
+  const int tig = lane & 3;
+  const int c0 = 2 * tig;
+  const int src = (lane & ~3) | ((tig + 3) & 3);
+  const int total_tasks = slice_meta[0] * GROUPS;
+  if (static_cast<int>(blockIdx.x) >= total_tasks) return;
+
+  int loaded_e = -1;
+  if (lut_stride == 0) {
+    for (int i = tid; i < 512; i += 128) {
+      reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut8_all) + i);
+    }
+    __syncthreads();
+  }
+  while (true) {
+    if (tid == 0) s_task = atomicAdd(&slice_meta[IsW2 ? 2 : 1], 1);
+    __syncthreads();
+    const int task = s_task;
+    if (task >= total_tasks) break;
+    const int sl = task / GROUPS;
+    const int tile = (task % GROUPS) * 4 + warp;
+    const int e = slice_e[sl];
+    const int g0 = slice_g0[sl];
+    const int ng = slice_ng[sl];
+    const int n_nb = (ng + 7) >> 3;
+
+    if (lut_stride != 0 && e != loaded_e) {
+      const uint16_t* lut_src = lut8_all + static_cast<size_t>(e) * lut_stride;
+      for (int i = tid; i < 512; i += 128) {
+        reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut_src) + i);
+      }
+      loaded_e = e;
+    }
+    if (tid < ng) {
+      const int pr = gpairs[g0 + tid];
+      s_pair[tid] = pr;
+      if constexpr (IsW2) {
+        s_alpha[tid] = lb_ldca_f32(alpha + pr);
+        s_ew[tid] = lb_ldca_f32(ew + pr);
+      } else {
+        s_row[tid] = pr >> 3;
+      }
+    }
+    __syncthreads();
+
+    const uint4* e_base = eptr ? eptr[e] : lno_all + static_cast<size_t>(e) * e_lno_stride;
+    const uint4* sp = e_base + static_cast<size_t>(tile) * BI * NU * 32 + lane;
+    uint4 nx[NU];
+    #pragma unroll
+    for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+
+    int d[NB][4];
+    // W2 scales only once, after its full 512-wide integer reduction.
+    float pacc[IsW2 ? 1 : NB][4];
+    #pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+      d[nb][0] = d[nb][1] = d[nb][2] = d[nb][3] = 0;
+      if constexpr (!IsW2) pacc[nb][0] = pacc[nb][1] = pacc[nb][2] = pacc[nb][3] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int bi = 0; bi < BI; ++bi) {
+      unsigned w[4 * NU];
+      #pragma unroll
+      for (int u = 0; u < NU; ++u) {
+        w[4 * u + 0] = nx[u].x; w[4 * u + 1] = nx[u].y;
+        w[4 * u + 2] = nx[u].z; w[4 * u + 3] = nx[u].w;
+      }
+      if (bi + 1 < BI) {
+        const uint4* sp_nxt = sp + static_cast<size_t>(bi + 1) * (NU * 32);
+        #pragma unroll
+        for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp_nxt + 32 * u);
+      }
+      const unsigned carry_e = (w[K - 1] >> (32 - T_C)) | ((w[2 * K - 1] >> (32 - T_C)) << T_C);
+      const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
+      const unsigned q0 = tig ? (nbv & TM) : 0u;
+      const unsigned q1 = tig ? (nbv >> T_C) : 0u;
+
+      #pragma unroll
+      for (int m = 0; m < 8; m += 2) {
+        unsigned A[4], A1[4];
+        lno_decode_a4<K>(w, q0, q1, m, s_lut, A);
+        lno_decode_a4<K>(w, q0, q1, m + 1, s_lut, A1);
+        #pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          if (nb < n_nb) {
+            const int p = 8 * nb + gi;
+            uint4 xb = make_uint4(0u, 0u, 0u, 0u);
+            if (p < ng) {
+              int row;
+              if constexpr (IsW2) row = s_pair[p];
+              else row = s_row[p];
+              const uint4* xp = reinterpret_cast<const uint4*>(
+                  qx + static_cast<size_t>(row) * X_DIM + bi * 256 + 64 * tig);
+              // Retain vector loads while keeping only one block's B fragment live.
+              xb = lb_ldca_u4(xp + (m >> 1));
+            }
+            lno_mma_s8(d[nb], A, make_uint2(xb.x, xb.y));
+            lno_mma_s8(d[nb], A1, make_uint2(xb.z, xb.w));
+          }
+        }
+      }
+      if constexpr (!IsW2) {
+        if ((bi & 1) == 1) {
+          const int grp = bi >> 1;
+          #pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            if (nb < n_nb) {
+              const int p0 = 8 * nb + c0, p1 = p0 + 1;
+              if (p0 < ng) {
+                const float a0 = lb_ldca_f32(alpha + static_cast<size_t>(s_row[p0]) * 4 + grp);
+                pacc[nb][0] = __fadd_rn(pacc[nb][0], __fmul_rn(a0, static_cast<float>(d[nb][0])));
+                pacc[nb][2] = __fadd_rn(pacc[nb][2], __fmul_rn(a0, static_cast<float>(d[nb][2])));
+              }
+              if (p1 < ng) {
+                const float a1 = lb_ldca_f32(alpha + static_cast<size_t>(s_row[p1]) * 4 + grp);
+                pacc[nb][1] = __fadd_rn(pacc[nb][1], __fmul_rn(a1, static_cast<float>(d[nb][1])));
+                pacc[nb][3] = __fadd_rn(pacc[nb][3], __fmul_rn(a1, static_cast<float>(d[nb][3])));
+              }
+              d[nb][0] = d[nb][1] = d[nb][2] = d[nb][3] = 0;
+            }
+          }
+        }
+      }
+    }
+    const float* tau_e = tau_all + static_cast<size_t>(e) * N_DIM;
+    const int n0 = tile * 16 + gi, n1 = n0 + 8;
+    const float t0 = __ldg(tau_e + n0), t1 = __ldg(tau_e + n1);
+    #pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+      if (nb < n_nb) {
+        const int p0 = 8 * nb + c0, p1 = p0 + 1;
+        if (p0 < ng) {
+          float* dst = out + static_cast<size_t>(s_pair[p0]) * N_DIM;
+          if constexpr (IsW2) {
+            const float a0 = s_alpha[p0], m0 = s_ew[p0];
+            dst[n0] = __fmul_rn(__fmul_rn(a0, static_cast<float>(d[nb][0])), __fmul_rn(t0, m0));
+            dst[n1] = __fmul_rn(__fmul_rn(a0, static_cast<float>(d[nb][2])), __fmul_rn(t1, m0));
+          } else {
+            dst[n0] = __fmul_rn(pacc[nb][0], t0);
+            dst[n1] = __fmul_rn(pacc[nb][2], t1);
+          }
+        }
+        if (p1 < ng) {
+          float* dst = out + static_cast<size_t>(s_pair[p1]) * N_DIM;
+          if constexpr (IsW2) {
+            const float a1 = s_alpha[p1], m1 = s_ew[p1];
+            dst[n0] = __fmul_rn(__fmul_rn(a1, static_cast<float>(d[nb][1])), __fmul_rn(t0, m1));
+            dst[n1] = __fmul_rn(__fmul_rn(a1, static_cast<float>(d[nb][3])), __fmul_rn(t1, m1));
+          } else {
+            dst[n0] = __fmul_rn(pacc[nb][1], t0);
+            dst[n1] = __fmul_rn(pacc[nb][3], t1);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+#endif  // Q4_HAS_SM80; host dispatch never selects this kernel on older GPUs.
+}
+#endif
 
 #if defined(YSKN_HIP_RDNA4)
 // RDNA 4 K=8 256-thr (8 warps = 8 tiles/CTA, GROUPS=8) SLICE=64 + hot-expert cached multi-slice W13 prefill.
@@ -3366,7 +3646,8 @@ __device__ __forceinline__ void lno_tile_m1_body(
 template <int K_MOE, int K_SH, bool UsePDL>
 __global__ void __launch_bounds__(256, 3)
 k_q4_moe_lnord_w13_m1_1w(
-    const uint4* __restrict__ w13_lno, const uint16_t* __restrict__ w13_lut8, int lut_stride,
+    const uint4* __restrict__ w13_lno, const uint4* const* __restrict__ w13_eptr,
+    const uint16_t* __restrict__ w13_lut8, int lut_stride,
     const float* __restrict__ w13_tau,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau,
@@ -3437,8 +3718,8 @@ k_q4_moe_lnord_w13_m1_1w(
     __syncthreads();
   }
   const size_t e_stride = 64ull * 4 * 2 * NU * 32;
-  const uint4* sp = w13_lno + static_cast<size_t>(e) * e_stride +
-                    (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
+  const uint4* e_base = (w13_eptr != nullptr) ? w13_eptr[e] : (w13_lno + static_cast<size_t>(e) * e_stride);
+  const uint4* sp = e_base + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
@@ -3510,7 +3791,8 @@ k_q4_moe_lnord_swiglu_rot_m1(
 template <int K_MOE, int K_SH, bool UsePDL>
 __global__ void __launch_bounds__(256, 3)
 k_q4_moe_lnord_w2_m1_1w(
-    const uint4* __restrict__ w2_lno, const uint16_t* __restrict__ w2_lut8, int lut_stride,
+    const uint4* __restrict__ w2_lno, const uint4* const* __restrict__ w2_eptr,
+    const uint16_t* __restrict__ w2_lut8, int lut_stride,
     const float* __restrict__ w2_tau,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau, const float* sh_g,
@@ -3565,7 +3847,8 @@ k_q4_moe_lnord_w2_m1_1w(
     reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut_src) + i);
   }
   const size_t e_stride = 128ull * 2 * NU * 32;
-  const uint4* sp = w2_lno + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
+  const uint4* e_base = (w2_eptr != nullptr) ? w2_eptr[e] : (w2_lno + static_cast<size_t>(e) * e_stride);
+  const uint4* sp = e_base + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
@@ -4521,7 +4804,8 @@ __global__ void __launch_bounds__(UW * 64, 2)
 __global__ void __launch_bounds__(UW * 64, Q4_HAS_SM80 ? ((UW == 2) ? 6 : 3) : ((UW == 2) ? 4 : 2))
 #endif
 k_q4_moe_lnord_w13_direct_ks2(
-    const uint4* __restrict__ lno_all, const uint16_t* __restrict__ lut8_all, int lut_stride,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
+    const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau,
@@ -4631,7 +4915,7 @@ k_q4_moe_lnord_w13_direct_ks2(
   const int pb = lb_ldca_i32(goff + ue);
   const int pe = lb_ldca_i32(goff + ue + 1);
   const float* tau_e = tau_all + static_cast<size_t>(e) * 1024;
-  const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_stride + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32;
+  const uint4* sp_blk = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32;
 
   constexpr int G_STEP = (K_MOE == 8) ? 16 : 8;
   for (int g0 = pb; g0 < pe; g0 += G_STEP) {
@@ -4770,7 +5054,7 @@ k_q4_moe_lnord_w13_direct_ks2(
     __syncthreads();
   }
 
-  const uint4* sp = lno_all + static_cast<size_t>(e) * e_stride + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
+  const uint4* sp = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
@@ -4983,7 +5267,8 @@ __global__ void __launch_bounds__(UW * 32, 2)
 __global__ void __launch_bounds__(UW * 32, Q4_HAS_SM80 ? ((UW == 8) ? 3 : ((UW == 2) ? 10 : 6)) : ((UW == 8) ? 2 : ((UW == 2) ? 8 : 4)))
 #endif
 k_q4_moe_lnord_w2_direct(
-    const uint4* __restrict__ lno_all, const uint16_t* __restrict__ lut8_all, int lut_stride,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
+    const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau, const float* sh_g,
@@ -5074,7 +5359,7 @@ k_q4_moe_lnord_w2_direct(
   const int pb = lb_ldca_i32(goff + ue);
   const int pe = lb_ldca_i32(goff + ue + 1);
   const float* tau_e = tau_all + static_cast<size_t>(e) * 2048;
-  const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32;
+  const uint4* sp_blk = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + static_cast<size_t>(tile) * 2 * NU * 32;
 
   constexpr int G_STEP = (K_MOE == 8) ? 16 : 8;
   for (int g0 = pb; g0 < pe; g0 += G_STEP) {
@@ -5159,7 +5444,7 @@ k_q4_moe_lnord_w2_direct(
     }
   }
 #else
-  const uint4* sp = lno_all + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
+  const uint4* sp = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
@@ -5289,11 +5574,11 @@ inline void launch_lnord_w13_m1_impl(
     LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>));
     lb_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
                       k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>,
-                      W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                      W.w13_lno, W.w13_eptr, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
                       sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
   } else {
     k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, false><<<ctas_1w, 256, 0, s>>>(
-        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        W.w13_lno, W.w13_eptr, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
         sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
   }
 }
@@ -5320,11 +5605,11 @@ inline void launch_lnord_w2_m1_impl(
     LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>));
     lb_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
                       k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>,
-                      W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                      W.w2_lno, W.w2_eptr, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
                       sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
   } else {
     k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, false><<<ctas_1w, 256, 0, s>>>(
-        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        W.w2_lno, W.w2_eptr, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
         sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
   }
 }
@@ -5351,7 +5636,7 @@ inline void launch_lnord_w13_direct_impl(
   if constexpr (UsePDL) {
     lb_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
                       k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 2, true, EvictM8>,
-                      W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                      W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
                       sh_gu_lno, sh_gu_lut, sh_gu_tau,
                       ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
                       ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
@@ -5359,14 +5644,14 @@ inline void launch_lnord_w13_direct_impl(
 #if defined(YSKN_HIP_RDNA4)
     // RDNA 4: 4 tiles x 2 K-splits per 256-thread CTA (half the CTAs of the UW=2 grid).
     k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 4, false, EvictM8><<<g_dir / 2, 256, 0, s>>>(
-        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
         sh_gu_lno, sh_gu_lut, sh_gu_tau,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
     return;
 #endif
     k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 2, false, EvictM8><<<g_dir, 128, 0, s>>>(
-        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
         sh_gu_lno, sh_gu_lut, sh_gu_tau,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
@@ -5405,7 +5690,7 @@ inline void launch_lnord_w2_direct_impl(
   if constexpr (UsePDL) {
     lb_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
                       k_q4_moe_lnord_w2_direct<K_W2, K_SH, 4, true, EvictM8>,
-                      W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                      W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
                       sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
                       ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
                       ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
@@ -5413,14 +5698,14 @@ inline void launch_lnord_w2_direct_impl(
 #if defined(YSKN_HIP_RDNA4)
     // RDNA 4: 8 tiles per 256-thread CTA (half the CTAs of the UW=4 grid).
     k_q4_moe_lnord_w2_direct<K_W2, K_SH, 8, false, EvictM8><<<g_dir / 2, 256, 0, s>>>(
-        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
         sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
     return;
 #endif
     k_q4_moe_lnord_w2_direct<K_W2, K_SH, 4, false, EvictM8><<<g_dir, 128, 0, s>>>(
-        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
         sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
@@ -5450,6 +5735,42 @@ inline void launch_lnord_w2_direct(
   }
 }
 
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+template <bool IsW2>
+inline void launch_lnord_prefill_tile64(
+    int k, const Q4MoeLnordWeights& W, const float* d_ew,
+    int32_t* slice_meta, const int32_t* slice_e, const int32_t* slice_g0, const int32_t* slice_ng,
+    Q4MoeLnordWorkspace& ws, cudaStream_t s) {
+  const uint4* lno = IsW2 ? W.w2_lno : W.w13_lno;
+  const uint4* const* eptr = IsW2 ? W.w2_eptr_mt : W.w13_eptr_mt;
+  const uint16_t* lut = IsW2 ? W.w2_lut8 : W.w13_lut8;
+  const int lut_stride = IsW2 ? W.w2_lut_stride : W.w13_lut_stride;
+  const float* tau = IsW2 ? W.w2_tau : W.w13_tau;
+  const int8_t* qx = IsW2 ? ws.d_qx_act : ws.d_qx_in;
+  const float* alpha = IsW2 ? ws.d_alpha_act : ws.d_alpha_in;
+  float* out = IsW2 ? ws.d_pair_out : ws.d_gu_rot;
+  switch (k) {
+    case 8:
+      k_q4_moe_lnord_prefill_tile64<8, IsW2><<<680, 128, 0, s>>>(
+          lno, eptr, lut, lut_stride, tau, d_ew, slice_meta, slice_e, slice_g0, slice_ng,
+          ws.d_gpairs, qx, alpha, out);
+      break;
+    case 6:
+      k_q4_moe_lnord_prefill_tile64<6, IsW2><<<680, 128, 0, s>>>(
+          lno, eptr, lut, lut_stride, tau, d_ew, slice_meta, slice_e, slice_g0, slice_ng,
+          ws.d_gpairs, qx, alpha, out);
+      break;
+    case 4:
+      k_q4_moe_lnord_prefill_tile64<4, IsW2><<<680, 128, 0, s>>>(
+          lno, eptr, lut, lut_stride, tau, d_ew, slice_meta, slice_e, slice_g0, slice_ng,
+          ws.d_gpairs, qx, alpha, out);
+      break;
+    default:
+      throw std::runtime_error("launch_lnord_prefill_tile64: K must be 4, 6, or 8");
+  }
+}
+#endif
+
 inline void launch_lnord_prefill_w13(
     int k_w13, const Q4MoeLnordWeights& W,
     int32_t* slice_meta, const int32_t* slice_e, const int32_t* slice_g0, const int32_t* slice_ng,
@@ -5457,19 +5778,19 @@ inline void launch_lnord_prefill_w13(
   switch (k_w13) {
     case 8:
       k_q4_moe_lnord_prefill_w13<8><<<g_persist, 128, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
       break;
     case 6:
       k_q4_moe_lnord_prefill_w13<6><<<g_persist, 128, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
       break;
     case 4:
       k_q4_moe_lnord_prefill_w13<4><<<g_persist, 128, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
       break;
@@ -5485,19 +5806,19 @@ inline void launch_lnord_prefill_w2(
   switch (k_w2) {
     case 8:
       k_q4_moe_lnord_prefill_w2<8><<<g_persist, 128, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
       break;
     case 6:
       k_q4_moe_lnord_prefill_w2<6><<<g_persist, 128, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
       break;
     case 4:
       k_q4_moe_lnord_prefill_w2<4><<<g_persist, 128, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
       break;
@@ -5699,6 +6020,20 @@ void dispatch_lnord_prefill(
     return;
   }
 #endif
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+  if (lno_prefill_use_tile64(W.experts_in_host)) {
+    // ceil(cnt/64) <= ceil(cnt/32): the existing three max_slices arrays remain sufficient.
+    k_lno_group_scan_tile64<<<1, 256, 0, s>>>(ws.d_cnt, ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_wpos,
+                                            slice_meta, slice_e, slice_g0, slice_ng);
+    k_lno_group_scatter<<<(n_pairs + 255) / 256, 256, 0, s>>>(d_eid, n_pairs, ws.d_wpos, ws.d_gpairs);
+    launch_lnord_prefill_tile64<false>(k_w13, W, nullptr, slice_meta, slice_e, slice_g0, slice_ng, ws, s);
+    k_q4_moe_lnord_swiglu_rot<false><<<(n_pairs + 3) / 4, 128, 0, s>>>(
+        ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act, n_pairs);
+    launch_lnord_prefill_tile64<true>(k_w2, W, d_ew, slice_meta, slice_e, slice_g0, slice_ng, ws, s);
+    k_q4_moe_lnord_combine_rot_out<false><<<T, 128, 0, s>>>(ws.d_pair_out, W.sg_out_w2, out_opt);
+    return;
+  }
+#endif
   k_lno_group_scan<<<1, 256, 0, s>>>(ws.d_cnt, ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_wpos,
                                      slice_meta, slice_e, slice_g0, slice_ng);
   k_lno_group_scatter<<<(n_pairs + 255) / 256, 256, 0, s>>>(d_eid, n_pairs, ws.d_wpos, ws.d_gpairs);
@@ -5748,6 +6083,151 @@ void launch_q4_moe_lnord_fused9(
   } else {
     dispatch_lnord_fused_sh<0>(x, d_eid, d_ew, W, k_w13, k_w2, nullptr, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
   }
+}
+
+// ============================================================================================================
+// Experimental: VRAM expert cache for host-resident layers (see Q4XCache in q4_moe_lnord.cuh).
+// ============================================================================================================
+__global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, const uint32_t* __restrict__ eid) {
+  // One block. Router ids are distinct within a token (top-8 of 256 distinct indices); duplicates are still handled: a
+  // repeated key reuses the slot resolved for its first occurrence, so a key is published and filled at most once.
+  __shared__ int s_slot[8];
+  __shared__ int s_key[8];
+  __shared__ int s_first[8];
+  __shared__ unsigned long long s_now;
+  __shared__ int s_nmiss;
+  __shared__ unsigned long long s_rs[256];
+  __shared__ int s_rj[256];
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) {
+    s_now = ++c.clock[0];
+    s_nmiss = 0;
+  }
+  __syncthreads();
+  if (tid < 8) {
+    const int key = l * 256 + static_cast<int>(eid[tid] & 255u);
+    s_key[tid] = key;
+  }
+  __syncthreads();
+  if (tid < 8) {
+    int first = tid;
+    for (int k = 0; k < tid; ++k)
+      if (s_key[k] == s_key[tid]) { first = k; break; }
+    s_first[tid] = first;
+    const int sl = c.map[s_key[tid]];
+    if (sl >= 0 && first == tid) c.stamp[sl] = s_now;
+    s_slot[tid] = sl;
+  }
+  __syncthreads();
+  for (int i = 0; i < 8; ++i) {
+    // Uniform (shared). s_slot[i] is only written for i itself, after the reduction barriers, so every thread reads it here
+    // before any write. A duplicate key keeps -1 in the loop and takes its first occurrence's slot after the loop.
+    if (s_slot[i] >= 0 || s_first[i] != i) continue;
+    // Victim = least recently used slot, ties by index; slots touched by this call (stamp == now) are never candidates.
+    unsigned long long bs = ~0ull;
+    int bj = 0x7fffffff;
+    for (int j = tid; j < c.S; j += 256) {
+      const unsigned long long st = c.stamp[j];
+      if (st != s_now && (st < bs || (st == bs && j < bj))) { bs = st; bj = j; }
+    }
+    s_rs[tid] = bs;
+    s_rj[tid] = bj;
+    __syncthreads();
+    for (int w = 128; w > 0; w >>= 1) {
+      if (tid < w) {
+        const unsigned long long os = s_rs[tid + w];
+        const int oj = s_rj[tid + w];
+        if (os < s_rs[tid] || (os == s_rs[tid] && oj < s_rj[tid])) { s_rs[tid] = os; s_rj[tid] = oj; }
+      }
+      __syncthreads();
+    }
+    if (tid == 0) {
+      const int v = s_rj[0];  // S >= 16 > 8 slots of this call, so a candidate always exists
+      const int old = c.owner[v];
+      if (old >= 0) {
+        c.map[old] = -1;
+        const int ol = old >> 8, oe = old & 255;
+        c.eptr13[old] = c.base13[ol] + static_cast<size_t>(oe) * c.n13[ol];
+        c.eptr2[old] = c.base2[ol] + static_cast<size_t>(oe) * c.n2[ol];
+      }
+      const int key = s_key[i];
+      c.owner[v] = key;
+      c.map[key] = v;
+      c.stamp[v] = s_now;
+      s_slot[i] = v;
+      c.miss[1 + 2 * s_nmiss] = v;
+      c.miss[2 + 2 * s_nmiss] = key;
+      ++s_nmiss;
+    }
+    __syncthreads();
+  }
+  if (tid < 8 && s_first[tid] == tid) {  // one publication per distinct key
+    c.eptr13[s_key[tid]] = c.pool13 + static_cast<size_t>(s_slot[tid]) * c.slot13;
+    c.eptr2[s_key[tid]] = c.pool2 + static_cast<size_t>(s_slot[tid]) * c.slot2;
+  }
+  if (tid == 0) {
+    int uniq = 0;
+    for (int k = 0; k < 8; ++k) uniq += (s_first[k] == k);
+    c.miss[0] = s_nmiss;
+    c.stats[0] += static_cast<unsigned long long>(uniq - s_nmiss);
+    c.stats[1] += static_cast<unsigned long long>(s_nmiss);
+  }
+}
+
+// Debug (YSKN_Q4_EXPERT_CACHE_CHECK=1): count invariant violations into stats[2]; runs after resolve (fill only writes pools).
+__global__ void __launch_bounds__(256) k_q4_xcache_check(Q4XCache c) {
+  unsigned long long bad = 0;
+  const int nkeys = c.M * 256;
+  for (int v = static_cast<int>(threadIdx.x); v < c.S; v += 256) {
+    const int key = c.owner[v];
+    if (key < -1 || key >= nkeys) { ++bad; continue; }
+    if (key >= 0) {
+      if (c.map[key] != v) ++bad;
+      if (c.eptr13[key] != c.pool13 + static_cast<size_t>(v) * c.slot13) ++bad;
+      if (c.eptr2[key] != c.pool2 + static_cast<size_t>(v) * c.slot2) ++bad;
+    }
+  }
+  for (int key = static_cast<int>(threadIdx.x); key < nkeys; key += 256) {
+    const int v = c.map[key];
+    const int kl = key >> 8, ke = key & 255;
+    if (v < -1 || v >= c.S) { ++bad; continue; }
+    if (v >= 0) {
+      if (c.owner[v] != key) ++bad;
+    } else {
+      if (c.eptr13[key] != c.base13[kl] + static_cast<size_t>(ke) * c.n13[kl]) ++bad;
+      if (c.eptr2[key] != c.base2[kl] + static_cast<size_t>(ke) * c.n2[kl]) ++bad;
+    }
+  }
+  if (bad) atomicAdd(&c.stats[2], bad);
+}
+
+__global__ void __launch_bounds__(256) k_q4_xcache_fill(Q4XCache c, int l) {
+  const int n = c.miss[0];
+  if (n == 0) return;
+  const size_t a = c.n13[l], b = c.n2[l], per = a + b, total = per * static_cast<size_t>(n);
+  const uint4* __restrict__ src13 = c.base13[l];
+  const uint4* __restrict__ src2 = c.base2[l];
+  for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * 256) {
+    const int m = static_cast<int>(i / per);
+    const size_t r = i - static_cast<size_t>(m) * per;
+    const int v = c.miss[1 + 2 * m];
+    const int e = c.miss[2 + 2 * m] & 255;
+    if (r < a) {
+      c.pool13[static_cast<size_t>(v) * c.slot13 + r] = src13[static_cast<size_t>(e) * a + r];
+    } else {
+      c.pool2[static_cast<size_t>(v) * c.slot2 + (r - a)] = src2[static_cast<size_t>(e) * b + (r - a)];
+    }
+  }
+}
+
+// Plain launches on purpose, with no early completion trigger, so the kernel launched next (the T=1 w13 kernel, possibly as a
+// programmatic dependent launch) cannot start before the fill has finished. The T=1 w2 kernel reads its pointer table and
+// starts loading codes from the slot before its own dependency wait; it is launched after w13 and the kernel between them,
+// so it relies on this too. Do not add an early trigger to the fill.
+void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s) {
+  k_q4_xcache_resolve<<<1, 256, 0, s>>>(c, l, d_eid);
+  if (c.check) k_q4_xcache_check<<<1, 256, 0, s>>>(c);
+  k_q4_xcache_fill<<<112, 256, 0, s>>>(c, l);
 }
 
 }  // namespace yskn_q4

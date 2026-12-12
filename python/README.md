@@ -334,6 +334,131 @@ its own predictions, with no tolerance (the same section).
 
 `YASAKANI_NVIDIA_SMI` names the nvidia-smi to use; `none` turns the GPU check and the context rule off.
 
+### Qwen4-35B-A3B expert layers in host RAM (`--host-expert-layers`, 12 GB cards)
+
+On a 12 GB card with a desktop, the 12 GB tier (`speed-light-12gb-v2.yskn`) can run out of GPU memory while it loads, even at 8K context:
+the engine fails in one of the last layers. `chat`, `serve`, `bench` and `selfcheck` take `--host-expert-layers {auto,off,N}` for
+Qwen4-35B-A3B folders:
+
+* `off` (default): nothing changes.
+* `N` (0 to 40): the routed-expert codes (`w13`/`w2` LNORD) of the last N layers are copied into pinned, mapped host RAM instead of VRAM,
+  and the GPU reads them over PCIe while it computes. The kernels, graphs and arithmetic are the same; only where those bytes live changes.
+  On one RTX 3090 the logits were bit for bit the same with 0, 3 and 40 layers in host RAM (a 37-token prompt, 8 decode steps, a 600-token
+  prompt; two loads each), and the same across 3, 4, 8 and 40 layers on one RTX 3060.
+* `auto`: after the context is chosen, the smallest N whose expert codes cover
+  `needed - (free from nvidia-smi - gap) + 256 MiB`. The gap is how much less free memory CUDA reports than nvidia-smi on that card,
+  measured just before planning in a short child process (CUDA driver API, the GPU matched by UUID), and printed as a note. It is not
+  a constant: 414 to 470 MiB on one RTX 3060 and 613 MiB on one RTX 3080 Ti, both driving a desktop. If it cannot be measured (no NVIDIA
+  driver API, no UUID), 400 MiB is used. The 256 MiB is a margin. If the load still runs out of VRAM (the desktop took some memory in
+  between), it is retried in the same process with more layers, until at least 512 MiB more are in host RAM, up to two times, with a
+  note each time. A load that runs out of VRAM now frees what it had reserved before it reports the error, so the
+  retry starts from the same free memory.
+
+`--vram-budget-mib M` caps Qwen4 planning free VRAM at `min(nvidia-smi free, M)`; it also applies to `info` and its idle estimate.
+Use `YASAKANI_VRAM_BUDGET_MIB` as a default; the CLI wins, including `0` to disable (otherwise use 2048..1048576 MiB).
+For example, `M=10240` on a 12288 MiB card leaves at least 2048 MiB outside the model's planning budget, for comparable runs.
+When the ceiling actually caps measured free VRAM, a constant 512 MiB nvidia-smi/CUDA gap is subtracted inside it (`YASAKANI_VRAM_BUDGET_GAP_MIB=0..4096` overrides).
+Without capping, the measured gap is retained; the note reports free VRAM, `capped=yes|no`, and the gap source. This limits planning, not CUDA allocations.
+`YASAKANI_VRAM_BUDGET_STRICT=1` with an active budget rejects uncapped runs and load OOMs without changing N; otherwise retries only offload more layers, never expand the cap.
+
+The host RAM is checked before loading: the expert codes plus the pinned PLE table plus 2,048 MiB must be available, or the command stops
+and says how much it needs. In the 12 GB tier a layer takes 192 or 224 MiB of host RAM (the last 4: 896 MiB; all 40: 8,448 MiB), freed when the model is closed.
+`YSKN_Q4_HOST_EXPERT_LAYERS=N` sets N directly and wins over the option (no `auto`, no retry). With layers in host RAM `--draft auto`
+keeps the drafter off on tight cards as before; `--draft on` forces it, with mixed results (faster on code, slower on prose).
+
+Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), `--draft off`, one request at a time, one run each:
+
+| context | N chosen by `auto` | VRAM in use | long prompt | reading 16K | generation |
+|---|---|---|---|---|---|
+| 8K | 4 | 11,591 MiB | — | — | 64.9–71.0 tok/s |
+| 32K | 4 | 11,721 MiB | 30,093 tokens in 24.9 s | 1,301 tok/s | 68.3 tok/s |
+| 128K | 7 | 11,655 MiB | 120,548 tokens in 134.4 s | 1,154 tok/s | 61.5 tok/s |
+
+Without the option the same card ran out of memory at 8K. With all 40 layers in host RAM the engine took 4,244 MiB of VRAM and generated
+at 29.7 tok/s (32K): each layer moved to host RAM costs some speed, so `auto` picks the smallest N that fits. Not tested: Windows, other
+12 GB cards, 8 GB cards, `--loop`, images.
+
+#### Experimental: a VRAM cache of the experts in host RAM (`--expert-cache`)
+
+Each layer in host RAM costs decode speed, because every token reads the 8 routed experts of that layer over PCIe. A conversation
+keeps choosing many of the same experts, so `--expert-cache {off,auto,S}` keeps the most recently used ones in VRAM:
+
+* `off` (default): nothing changes.
+* `auto`: 2 more layers go to host RAM, and the VRAM their codes used becomes cache slots (one slot holds one expert; 512 slots,
+  448 MiB, in the 12 GB tier). The engine uses the same VRAM as without the cache.
+* `S` (16 to 65536): that many slots. With `--host-expert-layers auto` their VRAM is added to what `auto` covers, so more layers
+  go to host RAM to make room; with a fixed N nothing is moved, and the load fails if the slots do not fit. Never more slots than
+  the layers in host RAM have experts (256 per layer).
+
+It needs layers in host RAM: on a card where everything fits, it stays off and says so. Only generation fills it. By default,
+reading a prompt still reads the experts it needs from host RAM, and with `auto` there are 2 more layers to read from there, so
+prompts read a little slower and generation is faster. With `YSKN_Q4_EXPERT_CACHE_PREFILL=1` (experimental) the kernels that read
+more than one token at a time (prompts, and the verify blocks of `--loop`) also take from the slots the experts that are there;
+they only read the cache and never fill it, so it holds what the last generation left in it. `YSKN_Q4_EXPERT_CACHE_SLOTS=S` sets
+the slots directly and wins over the option. On closing, the engine prints how many expert reads the cache served
+(`expert cache stats: hits=... misses=...`).
+
+Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), 128K context, `--loop 2`, `--draft off`,
+`--host-expert-layers auto`, one run each. The same 4 new conversations per row (5K to 11K prompt tokens, up to 256 generated,
+no thinking, temperature 0), times as the engine reports them, differences paired per conversation against `off`:
+
+| `--expert-cache` | layers in host RAM | slots | VRAM in use (card) | cache hits | generation | per generated token | reading the prompt | whole request |
+|---|---|---|---|---|---|---|---|---|
+| `off` | 8 | — | 11,682 MiB | — | 49.1 tok/s | — | — | — |
+| `auto` | 10 | 512 | 11,684 MiB | 92.9 % | 59.7 tok/s | −3.64 ms | +0.42 s | −0.52 s (faster in 3 of 4) |
+| `1024` | 12 | 1024 | 11,684 MiB | 96.4 % | 60.3 tok/s | −3.81 ms | +0.82 s | −0.16 s (2 of 4) |
+| `1536` | 14 | 1536 | 11,686 MiB | 97.5 % | 60.4 tok/s | −3.84 ms | +1.63 s | +0.64 s (0 of 4) |
+
+More slots raise the hit rate but hardly the generation speed, and each 256 slots cost one more layer read from host RAM for
+the prompt, so `auto` stays at 2 layers. The cache pays off when the request generates enough tokens: with `auto`, the request
+with the 11K-token prompt generated 179 tokens and took 0.07 s longer; the other three (5K to 8K prompt tokens, 256 generated)
+took 0.41 to 0.65 s less.
+
+The cache does not change the results: with the same number of layers in host RAM, the logits were bit for bit the same with
+and without it (16, 512 and 1024 slots; 6, 8 and 10 layers; `--loop 1` and `--loop 2`; with the CUDA graph and without; short
+T=2..8 blocks mixed into the generation; a generation cancelled and another conversation run before repeating it; a conversation
+saved, two others run, and the first restored; a prompt cancelled half-way), on that RTX 3060. With `YSKN_Q4_EXPERT_CACHE_CHECK=1`
+the engine verifies the cache's tables after every lookup and prints the violations it counted when it closes (0 in all of
+those runs; slow, for debugging). If the slots do not fit in VRAM the load fails saying how many MiB they needed; under
+`--host-expert-layers auto` the usual retry then moves more layers to host RAM and keeps the slots. Not tested: other cards,
+Windows, `--draft on` together with the cache, images.
+
+Reading the prompt from the slots (`YSKN_Q4_EXPERT_CACHE_PREFILL=1`), on the same RTX 3060 with `--vram-budget-mib 10752`
+(above), 128K context, `--loop 2`, `--expert-cache auto` (15 layers in host RAM, 512 slots), the same 4 conversations, two loads
+of each variant in mirrored order: reading the prompt went from 588 to 649 tokens per second (median), and each request was
+0.50 to 2.63 s shorter (median 1.15 s; 8 of 8 pairs), with the same generation speed (47.3 and 47.5 tok/s) and the same replies.
+Without the cache (`off`, 13 layers) the prompt read at 639 tok/s, so this gets back what the 2 more layers of `auto` cost there.
+The logits were bit for bit the same with and without it, with the same cases as above (16, 512 and 1024 slots; 8, 10 and 12
+layers; `--loop 1` and `--loop 2`; with and without the CUDA graph; cancel, save and restore, `truncate`), 0 violations with
+`YSKN_Q4_EXPERT_CACHE_CHECK=1`. Not tested: other cards, Windows.
+
+#### Experimental: fewer expert-weight reads during prefill (`YSKN_Q4_PF_TILE64`)
+
+Qwen4-35B-A3B prefill (passes of more than 32 tokens) groups the (token, expert) pairs for each expert into slices of up to
+32 pairs, decoding its weights once per slice. `YSKN_Q4_PF_TILE64=host` uses slices of up to 64 pairs only on layers whose
+experts are in host RAM (`--host-expert-layers` / `YSKN_Q4_HOST_EXPERT_LAYERS`), where it measured faster.
+`1` uses them on every layer; unset, `0` or any other value keeps the usual path. The variable is read once; set it before
+starting the process. CUDA only, on cards of compute capability 8.0 or newer with a build that includes the sm80 kernels;
+otherwise the usual path stays in use. HIP is unchanged. Each pair keeps the same arithmetic and order.
+
+Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), `--vram-budget-mib 10752`, 15 layers in host RAM,
+512 cache slots, `YSKN_Q4_EXPERT_CACHE_PREFILL=1`, one prompt read per run, three interleaved triplets. Speeds are approximate;
+changes are against the usual 32-pair slices:
+
+| `YSKN_Q4_PF_TILE64` | reading 4,096 tokens | change | reading 16,384 tokens | change |
+|---|---|---|---|---|
+| unset (32 pairs) | 1,060 tok/s | — | 1,056 tok/s | — |
+| `host` | 1,184 tok/s | +11.6 to +11.7 % | 1,185 tok/s | +12.2 to +12.4 % |
+| `1` | 1,150 tok/s | +8.3 to +8.5 % | 1,153 tok/s | +9.2 to +9.3 % |
+
+On one RTX 3090 24 GB with everything in VRAM, `1` made prompt reading 5.0 to 6.5 % slower; `host` changes nothing there,
+because no layer's experts are in host RAM.
+
+The logits' SHA-256 matched with the variable unset, `host`, `1` and an invalid value (`yes`) in 14 cases: prompt lengths from
+33 to 16,384 tokens, including slice boundaries, and a continuation after generation at a nonzero position. These checks ran
+on the RTX 3090 with everything in VRAM and on the RTX 3060 with 15 layers in host RAM (with and without the expert cache)
+and with 8 layers in host RAM. Not tested: Windows, HIP (unchanged), other cards, sm_89 / sm_120.
+
 ## The server
 
 ```bat
