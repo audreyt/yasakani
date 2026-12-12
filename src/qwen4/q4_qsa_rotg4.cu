@@ -767,7 +767,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_idx_score_pdl(
 __global__ void __launch_bounds__(128, 2) k_qsa_idx_score_wmma(
     const float* __restrict__ iq, const uint8_t* __restrict__ kp_fp8,
     const float* __restrict__ kp_sc, const int32_t* __restrict__ d_pos0,
-    int T, int G_cap, float* __restrict__ scores) {
+    int T, int G_cap, float* __restrict__ scores, int t_off = 0) {
 #if !Q4_HAS_SM80
   __shared__ __align__(16) __half s_k[64][136];  // 17,408 B (LD=136 halfs, 16B aligned)
   __shared__ __align__(16) __half s_q[16][136];  //  4,352 B
@@ -780,7 +780,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_idx_score_wmma(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  const int pos0   = q4_ldca_i32(d_pos0);
+  const int pos0   = q4_ldca_i32(d_pos0) + t_off;  // query row t of this call is global row t_off + t
   const int t_end  = min(T, t0 + 16);
   const int max_cg = (pos0 + t_end) >> 2;
 
@@ -876,7 +876,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_idx_score_wmma(
     }
   }
 #else
-  (void)iq; (void)kp_fp8; (void)kp_sc; (void)d_pos0; (void)T; (void)G_cap; (void)scores;
+  (void)iq; (void)kp_fp8; (void)kp_sc; (void)d_pos0; (void)T; (void)G_cap; (void)scores; (void)t_off;
 #endif
 }
 
@@ -3204,9 +3204,16 @@ void launch_q4_qsa_index_select(
                      d_idx_scores, d_pos0, max_groups_cap, d_sel_idx, 0);
 #if !defined(YSKN_HIP_RDNA4)
   } else if (T >= 16 && q4_runtime_use_wmma(k_qsa_idx_score_wmma)) {
-    k_qsa_idx_score_wmma<<<dim3((max_groups_cap + 63) / 64, (T + 15) / 16), 128, 0, s>>>(
-        iq, idx_kp_fp8, idx_kp_sc, d_pos0, T, max_groups_cap, d_idx_scores);
-    k_qsa_idx_topk512_pdl<false><<<T, 256, 0, s>>>(d_idx_scores, d_pos0, max_groups_cap, d_sel_idx, 0);
+    // Score + select in slices of score_batch_cap rows so the [rows, G] score scratch does not have to grow with the
+    // prefill chunk (long contexts keep a 64-row scratch and still read the prompt in kTmax-token chunks).
+    const int step = (score_batch_cap > 0 && score_batch_cap < T) ? score_batch_cap : T;
+    for (int t0 = 0; t0 < T; t0 += step) {
+      const int tb = (t0 + step <= T) ? step : (T - t0);
+      k_qsa_idx_score_wmma<<<dim3((max_groups_cap + 63) / 64, (tb + 15) / 16), 128, 0, s>>>(
+          iq + size_t(t0) * 512, idx_kp_fp8, idx_kp_sc, d_pos0, tb, max_groups_cap, d_idx_scores, t0);
+      k_qsa_idx_topk512_pdl<false><<<tb, 256, 0, s>>>(d_idx_scores, d_pos0, max_groups_cap,
+                                                    d_sel_idx + size_t(t0) * 2051, t0);
+    }
 #endif
   } else {
     const int step = (score_batch_cap > 0) ? score_batch_cap : T;

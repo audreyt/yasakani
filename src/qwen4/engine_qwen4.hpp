@@ -1895,6 +1895,7 @@ class EngineQwen4 {
 #endif
   int32_t* d_sel_idx_ = nullptr;
   float* d_idx_scores_ = nullptr;
+  int idx_score_rows_ = 0;  // rows of d_idx_scores_; the indexer scores longer prefill chunks in slices of this size
   float *d_rlog_ = nullptr, *d_ew_ = nullptr, *d_sh_g_ = nullptr;
   float *d_sh_gu_ = nullptr, *d_sh_act_ = nullptr, *d_sh_out_ = nullptr;
   uint32_t* d_eid_ = nullptr;

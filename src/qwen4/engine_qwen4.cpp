@@ -943,6 +943,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
 #else
   const int idx_score_t = (max_ctx_ > 131072) ? 64 : kTmax;
 #endif
+  idx_score_rows_ = idx_score_t;
   d_idx_scores_ = static_cast<float*>(alloc_gpu(size_t(idx_score_t) * max_groups * sizeof(float)));
   d_rlog_ = static_cast<float*>(alloc_gpu(size_t(kTmax) * 256 * 4));
   d_eid_ = static_cast<uint32_t*>(alloc_gpu(size_t(kTmax) * 8 * sizeof(uint32_t)));
@@ -2389,7 +2390,7 @@ void EngineQwen4::run_decoder_layer(
                                  d_sel_idx_, d_idx_scores_, st_, idx_score_t);
 #else
       launch_q4_qsa_index_select(d_qsa_iq_, idx_kp_fp8, idx_kp_sc, d_pos0_, T, max_groups_cap,
-                                 d_sel_idx_, d_idx_scores_, st_);
+                                 d_sel_idx_, d_idx_scores_, st_, idx_score_rows_);
 #endif
       if (pf_prof) g_pf_prof.mark_b(st_);
     }
@@ -3238,7 +3239,9 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
 #if defined(YSKN_HIP_RDNA4)
   const int idx_chunk_cap = kTmax;
 #else
-  const int idx_chunk_cap = (max_ctx_ > 131072) ? 64 : kTmax;
+  // The indexer scores in slices of idx_score_rows_ (see launch_q4_qsa_index_select), so long contexts no longer
+  // need 64-token prefill chunks to keep the score scratch small.
+  const int idx_chunk_cap = kTmax;
 #endif
   const int loop_chunk_cap = loop_.on ? loop_.max_tokens : kTmax;
   const int pos_end = pos_ + N;
@@ -3413,7 +3416,9 @@ int32_t EngineQwen4::prefill_multimodal(
 #if defined(YSKN_HIP_RDNA4)
   const int idx_chunk_cap = kTmax;
 #else
-  const int idx_chunk_cap = (max_ctx_ > 131072) ? 64 : kTmax;
+  // The indexer scores in slices of idx_score_rows_ (see launch_q4_qsa_index_select), so long contexts no longer
+  // need 64-token prefill chunks to keep the score scratch small.
+  const int idx_chunk_cap = kTmax;
 #endif
   auto check_mm_cancel = [&]() {
     if (cancel_token_.is_cancelled()) {
