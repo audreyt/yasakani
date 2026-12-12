@@ -508,7 +508,7 @@ class TestQwen4LoopHttpEndpoints(unittest.TestCase):
                     self.assertEqual(ans["arch"], "qwen4")
                     self.assertEqual(ans["layer_label"], "72L")
                     self.assertEqual(ans["default_omega"], 0.0)
-                    self.assertTrue(ctrl.event.is_set())
+                    self.assertTrue(ctrl.event.wait(5), "switch was not handed to the launcher")
                     self.assertEqual(ctrl.action, "switch")
                     self.assertEqual(ctrl.loop_passes, 3)
             finally:

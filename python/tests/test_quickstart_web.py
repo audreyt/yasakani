@@ -545,7 +545,7 @@ class ConfigStatusTests(Base):
         self.assertFalse(session.told_failed.is_set())
         ended.append(1)                                     # the server ended and the launcher did not ask for it
         self.assertEqual(get_json(port, "/webchat/status")["state"], "failed")
-        self.assertTrue(session.told_failed.is_set())
+        self.assertTrue(session.told_failed.wait(5))
         for state in ("stopping", "switching"):
             s = QS.WebSession("quality", SimpleNamespace(poll=lambda: None), 1)
             s.leave(state)
