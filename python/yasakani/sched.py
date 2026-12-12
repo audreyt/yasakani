@@ -513,6 +513,7 @@ class Scheduler:
         self._solo: Optional[_Stream] = None               # the stream the carrier runs alone (in engine.generate)
         self._solo_movable = False
         self._want_move = False
+        self._solo_toked = False                           # the solo request has emitted its first token (its prefill is done): engine.cancel() is safe
         self._busy: Optional[Ticket] = None                 # the ticket the scheduler works on outside the slots (admission, back)
         self._excl = None                                   # the owner with exclusive carrier access (visual and/or logits)
         self._excl_vis = False                              # True while self._excl holds visual_input
@@ -556,7 +557,8 @@ class Scheduler:
             self._waiting.append(t)
             if self._solo is not None and self._solo_movable and not self._want_move:
                 self._want_move = True                       # the stream on the carrier moves into a slot at its next pass boundary
-                self.engine.cancel()
+                if self._solo_toked:
+                    self.engine.cancel()                   # inside the prefill engine.cancel() aborts the engine: the hook cancels at the first token
             self._cond.notify_all()
         return t
 
@@ -622,16 +624,16 @@ class Scheduler:
         """Stop: running requests end ("cancelled" at their next pass boundary), waiting ones get an error."""
         with self._cond:
             self._stop = True
-            if self._solo is not None:
-                self.engine.cancel()
+            if self._solo is not None and self._solo_toked:
+                self.engine.cancel()                        # inside the prefill engine.cancel() aborts the engine: the hook cancels at the first token
             self._cond.notify_all()
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout)
 
     def _cancelled(self, t: Ticket) -> None:
         with self._cond:
-            if self._solo is not None and self._solo.ticket is t:
-                self.engine.cancel()                         # the carrier runs exactly this request: stop it now
+            if self._solo is not None and self._solo.ticket is t and self._solo_toked:
+                self.engine.cancel()                         # the carrier runs exactly this request: stop it now (never inside its prefill: the hook cancels at the first token)
             self._cond.notify_all()
 
     def _released(self, owner) -> None:
@@ -1334,6 +1336,8 @@ class Scheduler:
                     x.push([int(v) for v in ids[seen[0]:n]])
                     seen[0] = n
                 with self._cond:
+                    if n > 0:
+                        self._solo_toked = True             # the prefill is over: engine.cancel() is safe from here
                     if movable and not self._solo_movable and self._waiting and time.perf_counter() >= look[0]:
                         look[0] = time.perf_counter() + SOLO_CHECK_S
                         if self._spare() is not None:        # a kept slot was given up (or its request ended): move now
@@ -1345,6 +1349,7 @@ class Scheduler:
                 self._solo = x
                 self._solo_movable = movable and self._spare() is not None
                 self._want_move = self._solo_movable and bool(self._waiting)
+                self._solo_toked = False
             self._count()
             t_call = time.perf_counter()
             try:
