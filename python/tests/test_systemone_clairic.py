@@ -11,10 +11,12 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from unittest.mock import Mock
 
 import numpy as np
 
 from yasakani import clairic, grammar, qwen4_native as qn, server, systemone
+from yasakani.qwen4_runner import Qwen4PreparedImage, Qwen4Runner
 
 
 # ---- Deterministic tiny tokenizer + mock engine for offline tests ---------------------------------------------------
@@ -351,6 +353,39 @@ class TestSystemOneAndClairic(unittest.TestCase):
         # Saved state ONCE and restored before each of 6 branches + 1 final park restore = 7 restores!
         self.assertEqual(runner.engine.save_calls, 1)
         self.assertEqual(runner.engine.restore_calls, 7)
+
+    def test_systemone_image_scoring_uses_qwen4_adapter(self):
+        tok = _MiniTok()
+        image_url = "data:image/png;base64,iVBORw0KGgo="
+        image = Qwen4PreparedImage(np.zeros((1, 32, 32, 3), dtype=np.uint8), (1, 2, 2), 1, "test-image")
+        embeds = np.zeros((1, 1), dtype=np.uint16)
+        vision = SimpleNamespace(prepare_images=Mock(return_value=[image]), encode_with_cache=Mock(return_value=embeds))
+        engine = _MockSnapEngine(tok, self._make_scorer())
+        engine.supports_state_snapshot = False
+        engine.supports_vision = True
+        engine.read_prompt_multimodal = Mock(side_effect=lambda ids, embeds, **kwargs: engine.read_prompt(ids))
+        runner = Qwen4Runner(engine, SimpleNamespace(tok=tok, encoder=_MiniEncoder(tok)), vision=vision)
+
+        res = systemone.run_systemone(
+            runner,
+            {
+                "state": "Look at the image.",
+                "images": [image_url],
+                "debias": "none",
+                "questions": {"visible": {"type": "noul", "instructions": "Is an object visible?"}},
+            },
+            model_id="qwen4-35b-a3b-yskn",
+        )
+
+        vision.prepare_images.assert_called_once_with([image_url])
+        vision.encode_with_cache.assert_called_once_with(engine, image)
+        engine.read_prompt_multimodal.assert_called_once()
+        (prompt_ids, visual_embeds), kwargs = engine.read_prompt_multimodal.call_args
+        self.assertIn(systemone.IMAGE_PAD_ID, prompt_ids)
+        self.assertIs(visual_embeds, embeds)
+        self.assertEqual(kwargs["image_grids_thw"], [image.grid_thw])
+        self.assertGreater(res["answers"]["visible"]["noul"], 0.9)
+        self.assertEqual(res["usage"], {"input_tokens": len(prompt_ids), "output_tokens": 0})
 
     def test_systemone_independent_bitwise_invariance(self):
         tok = _MiniTok()
