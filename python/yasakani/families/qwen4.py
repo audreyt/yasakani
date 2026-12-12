@@ -43,6 +43,7 @@ from ..qwen4_tokenizer import (
     Qwen4ChatFormatter,
     Qwen4OutputStream,
     Qwen4Tokenizer,
+    committed_turns_enabled,
 )
 from ..runtime import QWEN4_ARCH, QWEN4_CONTAINER_MAGICS, QWEN4_HIDDEN, QWEN4_VOCAB_SIZE
 
@@ -380,7 +381,7 @@ class Qwen4Dialect:
         if callable(fn):
             try:
                 fed = fn()
-                return fed if fed else None
+                return fed if len(fed) else None
             except Exception:
                 return None
         return None
@@ -422,7 +423,9 @@ class Qwen4Dialect:
             eff_norm = self.fmt.normalize_effort(raw_effort)
             eff = Qwen4ChatEncoder.normalize_thinking_controls(enable_thinking, eff_norm)
             enc_kw: Dict[str, Any] = {}
-            if getattr(self.fmt.encoder, "_committed_turns", None) is not None:
+            # The live tokens only matter to the committed-turn side-table (to pick the variant already in the live state);
+            # with the table off (the default) they are not read at all.
+            if committed_turns_enabled() and self.committed_turn_cache:
                 enc_kw["live_fed_ids"] = self._get_live_fed_ids()
             segs = self.fmt.encoder.encode(
                 norm_messages,
@@ -666,14 +669,21 @@ class Qwen4Dialect:
         content: str,
         tool_calls: Sequence[dict],
     ) -> None:
-        cache = getattr(self.tok, "committed_turn_cache", None)
-        if cache is None:
+        cache = self.committed_turn_cache
+        if cache is None or not committed_turns_enabled() or prep.visual is not None:
             return
+        asst_open = self.tok.tokenize_segment("<|im_start|>assistant\n", allow_special=True)
+        generation_open = [*asst_open, self.think_start_id]
+        if not prep.in_reasoning:
+            generation_open.append(self.think_end_id)
+        # Strip the generation framing to match the encoder's prefix before the assistant message.
+        if not np.array_equal(prep.prompt_ids[-len(generation_open):], generation_open):
+            return
+
         raw_ids = [int(x) for x in np.asarray(gen_ids, dtype=np.int32).ravel().tolist()]
         eos_set = set(int(x) for x in self.eos_ids)
         while raw_ids and raw_ids[-1] in eos_set:
             raw_ids.pop()
-        asst_open = self.tok.tokenize_segment("<|im_start|>assistant\n", allow_special=True)
         asst_close = self.tok.tokenize_segment("<|im_end|>\n", allow_special=True)
         if prep.in_reasoning:
             if self.think_end_id not in raw_ids:
@@ -691,6 +701,7 @@ class Qwen4Dialect:
         cache.record(
             content,
             tool_calls,
+            parent_ids=prep.prompt_ids[:-len(generation_open)],
             ids_with_think=ids_with,
             ids_without_think=ids_without,
             raw_reasoning_text=raw_reason,

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import codecs
 import copy
+import hashlib
 import json
 import os
 import re
@@ -243,11 +244,16 @@ def _canonical_tool_args_json(arguments: Any) -> str:
         return str(arguments)
 
 
+_CommittedTurnKey: TypeAlias = Tuple[bytes, str, Tuple[Tuple[str, str], ...]]
+
+
 def make_committed_turn_key(
     content: Any,
     tool_calls: Any,
-) -> Optional[Tuple[str, Tuple[Tuple[str, str], ...]]]:
-    """Build canonical lookup key ``(normalized_content, canonical_tool_calls_tuple)`` for an assistant turn."""
+    *,
+    parent_digest: bytes,
+) -> Optional[_CommittedTurnKey]:
+    """Key one assistant turn by its preceding tokens and canonical visible message."""
     if content is None:
         norm_text = ""
     elif isinstance(content, str):
@@ -289,21 +295,36 @@ def make_committed_turn_key(
 
     if not norm_text and not canon_calls:
         return None
-    return (norm_text, tuple(canon_calls))
+    return (parent_digest, norm_text, tuple(canon_calls))
+
+
+COMMITTED_TURNS_ENV = "YASAKANI_Q4_COMMITTED_TURNS"
+
+
+def committed_turns_enabled() -> bool:
+    """Whether historical assistant turns are rendered from the committed-token side-table (opt-in, off by default).
+
+    The original table was keyed only by content and tool calls: repeated visible turns could share one entry. When enabled,
+    parent-token binding distinguishes those turns, but the 16-entry LRU still evicts old turns. An evicted turn falls back to
+    the template even if its generated tokens remain in the live state, so a later prompt may diverge far from its end and
+    require a full read. Off, every turn uses the template (as in 0.7.2) and a difference in the last generated turn is left to
+    the exact native rollback. ``YASAKANI_Q4_COMMITTED_TURNS=1`` turns the table back on."""
+    return (os.environ.get(COMMITTED_TURNS_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
 
 
 class Qwen4CommittedTurnCache:
     """Thread-safe 16-entry LRU side-table of recently generated Qwen4 assistant turns.
 
-    Preserves exact ``<think>...</think>`` and ``<tool_call>`` token IDs across Turn N+1
-    even when OpenAI-compatible clients (such as OpenCode ``@ai-sdk/openai-compatible``)
-    drop ``reasoning_content`` or reformat JSON tool-call arguments.
+    Reuses generated tokens for best-effort continuation keyed by parent tokens
+    and normalized visible content and tool calls. Conflicts disable reuse until
+    eviction or clearing, after which a newer generation can match an older
+    transcript. Exact replay requires the original generated tokens.
     """
 
     def __init__(self, maxsize: int = 16):
         self.maxsize = max(1, int(maxsize))
         self._lock = threading.RLock()
-        self._entries: "OrderedDict[Tuple[str, Tuple[Tuple[str, str], ...]], CommittedAssistantTurn]" = OrderedDict()
+        self._entries: OrderedDict[_CommittedTurnKey, Optional[CommittedAssistantTurn]] = OrderedDict()
 
     def __len__(self) -> int:
         with self._lock:
@@ -318,11 +339,13 @@ class Qwen4CommittedTurnCache:
         content: Any,
         tool_calls: Any,
         *,
+        parent_ids: Sequence[int] | np.ndarray,
         ids_with_think: Sequence[int],
         ids_without_think: Sequence[int],
         raw_reasoning_text: str = "",
     ) -> bool:
-        key = make_committed_turn_key(content, tool_calls)
+        parent_digest = hashlib.sha256(np.asarray(parent_ids, dtype="<i4").tobytes()).digest()
+        key = make_committed_turn_key(content, tool_calls, parent_digest=parent_digest)
         if key is None:
             return False
         w_tup = tuple(int(x) for x in ids_with_think)
@@ -335,15 +358,15 @@ class Qwen4CommittedTurnCache:
             raw_reasoning_text=str(raw_reasoning_text or ""),
         )
         with self._lock:
-            if key in self._entries:
-                self._entries.pop(key)
-            self._entries[key] = entry
+            # Keep conflicting records ineligible until the key is evicted or cleared.
+            self._entries[key] = entry if self._entries.get(key, entry) == entry else None
+            self._entries.move_to_end(key)
             while len(self._entries) > self.maxsize:
                 self._entries.popitem(last=False)
         return True
 
-    def lookup(self, content: Any, tool_calls: Any) -> Optional[CommittedAssistantTurn]:
-        key = make_committed_turn_key(content, tool_calls)
+    def lookup(self, content: Any, tool_calls: Any, *, parent_digest: bytes) -> Optional[CommittedAssistantTurn]:
+        key = make_committed_turn_key(content, tool_calls, parent_digest=parent_digest)
         if key is None:
             return None
         with self._lock:
@@ -506,7 +529,12 @@ class Qwen4ChatEncoder:
             (idx for idx in range(len(msgs) - 1, -1, -1) if msgs[idx].get("role") == "user"),
             -1,
         )
-        turn_cache: Optional[Qwen4CommittedTurnCache] = getattr(self.tok, "committed_turn_cache", None)
+        turn_cache: Optional[Qwen4CommittedTurnCache] = (
+            getattr(self.tok, "committed_turn_cache", None) if committed_turns_enabled() else None
+        )
+        parent_hash = hashlib.sha256()
+        hashed_segments = parent_len = 0
+        matching_live = live_fed_ids
         asst_seen = 0
 
         for i, m in enumerate(msgs):
@@ -520,41 +548,48 @@ class Qwen4ChatEncoder:
                     orig_asst_meta[asst_seen] if asst_seen < len(orig_asst_meta) else (i < len(msgs) - 1, "")
                 )
                 asst_seen += 1
-                substituted = False
                 if is_hist and turn_cache is not None and len(turn_cache) > 0:
-                    entry = turn_cache.lookup(m.get("content"), m.get("tool_calls"))
-                    if entry is not None:
+                    new_segments = segs[hashed_segments:]
+                    if any(s.tag.endswith("/image") for s in new_segments):
+                        # The image's actual context also depends on its visual embeddings.
+                        turn_cache = None
+                    else:
+                        new_ids = np.asarray(self.to_tokens(new_segments), dtype="<i4")
+                        parent_hash.update(new_ids)
+                        end = parent_len + len(new_ids)
+                        if matching_live is not None and not np.array_equal(
+                            matching_live[parent_len:end], new_ids,
+                        ):
+                            matching_live = None
+                        hashed_segments, parent_len = len(segs), end
+                        entry = turn_cache.lookup(
+                            m.get("content"), m.get("tool_calls"), parent_digest=parent_hash.digest()
+                        )
+                        # Clients may echo dropped reasoning as an empty string.
+                        # Both forms allow reuse; preserve_thinking controls stripping.
                         orig_r_strip = orig_reason.strip()
-                        if not orig_r_strip or orig_r_strip == entry.raw_reasoning_text.strip():
-                            keeps_think = eff_preserve or (i > last_user)
-                            chosen_ids: Optional[Tuple[int, ...]] = None
-                            if live_fed_ids and not any(
-                                s.allow_special and s.tag.endswith("/image") for s in segs
+                        if entry is not None and (
+                            not orig_r_strip or orig_r_strip == entry.raw_reasoning_text.strip()
+                        ):
+                            keeps_think = eff_preserve or i > last_user
+                            chosen_ids = entry.ids_with_think if keeps_think else entry.ids_without_think
+                            if (
+                                keeps_think and not orig_r_strip and matching_live is not None
+                                and not _matches_live_prefix(matching_live, parent_len, entry.ids_with_think)
+                                and _matches_live_prefix(matching_live, parent_len, entry.ids_without_think)
                             ):
-                                cur_offset = len(self.to_tokens(segs))
-                                if _matches_live_prefix(live_fed_ids, cur_offset, entry.ids_with_think):
-                                    chosen_ids = entry.ids_with_think
-                                elif _matches_live_prefix(live_fed_ids, cur_offset, entry.ids_without_think):
-                                    chosen_ids = entry.ids_without_think
-                            if chosen_ids is None:
-                                chosen_ids = (
-                                    entry.ids_with_think
-                                    if (keeps_think and entry.ids_with_think)
-                                    else entry.ids_without_think
+                                chosen_ids = entry.ids_without_think
+                            segs.append(
+                                EncodeSegment(
+                                    text=self.tok.decode(chosen_ids),
+                                    allow_special=True,
+                                    trainable=True,
+                                    tag="asst/committed",
+                                    token_ids=chosen_ids,
                                 )
-                            if chosen_ids:
-                                segs.append(
-                                    EncodeSegment(
-                                        text=self.tok.decode(chosen_ids),
-                                        allow_special=True,
-                                        trainable=True,
-                                        tag="asst/committed",
-                                        token_ids=chosen_ids,
-                                    )
-                                )
-                                substituted = True
-                if not substituted:
-                    self._render_assistant(segs, m)
+                            )
+                            continue
+                self._render_assistant(segs, m)
             elif role == "tool":
                 self._render_tool(segs, m)
             else:

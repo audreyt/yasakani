@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import ctypes as C
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -32,6 +33,7 @@ import tempfile
 import threading
 import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest import mock
@@ -388,7 +390,11 @@ class PartAOpenCodeCacheHitTests(unittest.TestCase):
         )
         self.assertIn("<think>\nLine1\n</think>\nHello!", rendered3)
 
-    def test_a1_opencode_16_entry_lru_committed_turn_side_table_100_percent_lcp(self) -> None:
+    def test_a1_opencode_committed_turn_cache_reuses_exact_tokens(self) -> None:
+        # The side-table is opt-in (YASAKANI_Q4_COMMITTED_TURNS=1).
+        env = mock.patch.dict(os.environ, {"YASAKANI_Q4_COMMITTED_TURNS": "1"})
+        env.start()
+        self.addCleanup(env.stop)
         tok = _build_synthetic_qwen4_tokenizer(Path(self._td.name))
         fmt = qtok.Qwen4ChatFormatter(tok)
         tools = [
@@ -462,6 +468,12 @@ class PartAOpenCodeCacheHitTests(unittest.TestCase):
             temperature=0.0,
             template_kwargs={"enable_thinking": True},
         )
+        empty_reasoning = list(p2.messages)
+        empty_reasoning[1] = {**empty_reasoning[1], "reasoning_content": ""}
+        self.assertEqual(
+            runner.prepare(replace(p2, messages=empty_reasoning))[0].tolist(),
+            runner.prepare(p2)[0].tolist(),
+        )
         u2 = runner.run(p2, lambda k, v: None)
         self.assertEqual(u2.finish, "stop")
         # 100% VERBATIM cache hit across the entire Turn 1 prompt + generated assistant turn!
@@ -481,25 +493,131 @@ class PartAOpenCodeCacheHitTests(unittest.TestCase):
         )
         self.assertIn("Plan step 1.", encoded_t3_keep)
         self.assertIn('[ { "id": 1, "done": false } ]', encoded_t3_keep)
+        self.assertIn("All done.", encoded_t3_keep)
 
-        encoded_t3_strip = tok.decode(
-            fmt.encoder.to_tokens(fmt.encoder.encode(p3_msgs, tools=tools, add_generation_prompt=True, preserve_thinking=False))
+        t3_strip_ids = fmt.encoder.render_tokens(
+            p3_msgs, tools=tools, add_generation_prompt=True, preserve_thinking=False,
         )
+        encoded_t3_strip = tok.decode(t3_strip_ids)
         self.assertNotIn("Plan step 1.", encoded_t3_strip)
         self.assertIn('[ { "id": 1, "done": false } ]', encoded_t3_strip)
+        self.assertNotIn("All done.", encoded_t3_strip)  # Turn 2 now has different parent tokens.
 
-        # Verify 16-entry LRU eviction and thread safety
-        cache = qtok.Qwen4CommittedTurnCache(16)
-        for i in range(16):
-            self.assertTrue(
-                cache.record(f"msg-{i}", None, ids_with_think=(i + 1,), ids_without_think=(i + 1,), raw_reasoning_text=f"r-{i}")
-            )
-        self.assertIsNotNone(cache.lookup("msg-0", None))  # promote msg-0 to MRU
-        self.assertTrue(
-            cache.record("msg-16", None, ids_with_think=(17,), ids_without_think=(17,), raw_reasoning_text="r-16")
+        p3 = chat.ChatParams(messages=p3_msgs, tools=tools)
+        eng._fed_ids = t3_strip_ids.copy()
+        self.assertEqual(runner.prepare(p3)[0].tolist(), t3_strip_ids)
+
+        # A coincidentally matching assistant span in a different live prompt cannot pick a variant.
+        eng._fed_ids[0] = fmt.eos_ids[0]
+        self.assertEqual(tok.decode(runner.prepare(p3)[0]), encoded_t3_keep)
+
+        # A request to strip old reasoning takes precedence over a live match with reasoning.
+        eng._fed_ids = fmt.encoder.render_tokens(p3_msgs, tools=tools, add_generation_prompt=True)
+        p3.template_kwargs = {"preserve_thinking": False}
+        self.assertEqual(runner.prepare(p3)[0].tolist(), t3_strip_ids)
+
+    @mock.patch.dict(os.environ, {"YASAKANI_Q4_COMMITTED_TURNS": "1"})
+    def test_a1_identical_visible_tool_turns_keep_distinct_parents(self) -> None:
+        cache = self.tok.committed_turn_cache
+        self.addCleanup(cache.clear)
+        tools = [{"type": "function", "function": {"name": "read"}}]
+        assistant = {
+            "role": "assistant",
+            "content": "Reading.",
+            "tool_calls": [{
+                "id": "call_replayed",
+                "type": "function",
+                "function": {"name": "read", "arguments": '{"path":"notes.txt"}'},
+            }],
+        }
+        tool = {"role": "tool", "tool_call_id": "call_replayed", "content": "ok"}
+        parents = [{"role": "user", "content": f"Question {letter}"} for letter in "ABC"]
+        reasons = ["Reason for A.\n", "Reason for B.\n"]
+        scripts = [self._encode_raw_gen([
+            (reason, False),
+            (qtok.THINK_C, True),
+            ("Reading.\n\n", False),
+            (qtok.TOOL_CALL_O, True),
+            ("\n<function=read>\n<parameter=path>\nnotes.txt\n</parameter>\n</function>\n", False),
+            (qtok.TOOL_CALL_C, True),
+            (qtok.IM_END, True),
+        ]) for reason in reasons]
+        eng = _ScriptedQwen4Engine(scripts, vocab_size=self.tok.vocab_size)
+        runner = qrun.Qwen4Runner(eng, self.fmt, draft_policy="off")
+        replays = [chat.ChatParams(messages=[parent, assistant, tool], tools=tools) for parent in parents]
+        uncached = [runner.prepare(params)[0].tolist() for params in replays]
+        fed_by_parent = []
+
+        for i, parent in enumerate(parents[:2]):
+            usage = runner.run(chat.ChatParams(messages=[parent], tools=tools, temperature=0.0), lambda *_: None)
+            self.assertEqual(usage.finish, "tool_calls")
+            fed_by_parent.append(eng.fed_ids)
+            self.assertEqual(runner.prepare(replays[i + 1])[0].tolist(), uncached[i + 1])
+
+        self.assertEqual(len(fed_by_parent[0]), len(fed_by_parent[1]))
+        self.assertEqual(len(cache), 2)
+        for params, fed in zip(replays, fed_by_parent):
+            with self.subTest(parent=params.messages[0]["content"]):
+                self.assertEqual(tuple(runner.prepare(params)[0][:len(fed)]), fed)
+
+    @mock.patch.dict(os.environ, {"YASAKANI_Q4_COMMITTED_TURNS": "1"})
+    def test_a1_conflicting_spans_for_one_parent_use_supplied_message(self) -> None:
+        cache = self.tok.committed_turn_cache
+        self.addCleanup(cache.clear)
+        dialect = Qwen4Dialect(self.fmt)
+        user = {"role": "user", "content": "Same question"}
+        prep = dialect.prepare_turn(chat.ChatParams(messages=[user]))
+        assistant = {"role": "assistant", "content": "Same answer", "reasoning_content": "First thought"}
+        replay = chat.ChatParams(messages=[user, assistant, {"role": "user", "content": "Next"}])
+        uncached = dialect.prepare_turn(replay).prompt_ids.tolist()
+        first = self._encode_raw_gen([
+            ("First thought", False), (qtok.THINK_C, True), (" Same answer", False), (qtok.IM_END, True),
+        ])
+        second = self._encode_raw_gen([
+            ("Other thought", False), (qtok.THINK_C, True), (" Same answer", False), (qtok.IM_END, True),
+        ])
+        for gen in (first, first):
+            dialect.record_committed_turn(prep=prep, gen_ids=gen, content="Same answer", tool_calls=[])
+            self.assertNotEqual(dialect.prepare_turn(replay).prompt_ids.tolist(), uncached)
+
+        for gen in (second, first):
+            dialect.record_committed_turn(prep=prep, gen_ids=gen, content="Same answer", tool_calls=[])
+            self.assertEqual(dialect.prepare_turn(replay).prompt_ids.tolist(), uncached)
+        assistant.pop("reasoning_content")
+        self.assertNotIn("thought", self.tok.decode(dialect.prepare_turn(replay).prompt_ids))
+
+    @mock.patch.dict(os.environ, {"YASAKANI_Q4_COMMITTED_TURNS": "1"})
+    def test_a1_committed_turn_requires_a_text_generation_prefix(self) -> None:
+        cache = self.tok.committed_turn_cache
+        self.addCleanup(cache.clear)
+        dialect = Qwen4Dialect(self.fmt)
+        user = {"role": "user", "content": "Hello"}
+        thinking_off = {"enable_thinking": False}
+        prep = dialect.prepare_turn(chat.ChatParams(messages=[user], template_kwargs=thinking_off))
+        gen = self._encode_raw_gen([(" Hello back", False), (qtok.IM_END, True)])
+        for invalid_prep in (replace(prep, prompt_ids=prep.prompt_ids[:-1]), replace(prep, visual=object())):
+            dialect.record_committed_turn(prep=invalid_prep, gen_ids=gen, content="Hello back", tool_calls=[])
+            self.assertEqual(len(cache), 0)
+
+        dialect.record_committed_turn(prep=prep, gen_ids=gen, content="Hello back", tool_calls=[])
+        replay = chat.ChatParams(
+            messages=[user, {"role": "assistant", "content": "Hello back"}, {"role": "user", "content": "Next"}],
+            template_kwargs=thinking_off,
         )
-        self.assertIsNotNone(cache.lookup("msg-0", None))
-        self.assertIsNone(cache.lookup("msg-1", None))
+        expected = prep.prompt_ids.tolist() + gen
+        self.assertEqual(dialect.prepare_turn(replay).prompt_ids[:len(expected)].tolist(), expected)
+
+    def test_a1_committed_turn_cache_evicts_least_recently_used_key(self) -> None:
+        cache = qtok.Qwen4CommittedTurnCache(16)
+        digest = hashlib.sha256().digest()
+        for i in range(16):
+            ids = (i,)
+            self.assertTrue(cache.record(f"msg-{i}", None, parent_ids=(), ids_with_think=ids, ids_without_think=ids))
+        self.assertIsNotNone(cache.lookup("msg-0", None, parent_digest=digest))
+        self.assertTrue(cache.record("msg-16", None, parent_ids=(), ids_with_think=(16,), ids_without_think=(16,)))
+        self.assertEqual(len(cache), 16)
+        self.assertIsNotNone(cache.lookup("msg-0", None, parent_digest=digest))
+        self.assertIsNone(cache.lookup("msg-1", None, parent_digest=digest))
 
     def test_a2_qwen4_engine_truncate_never_self_wipes_on_unsupported(self) -> None:
         # 1) Older DLL without yskn_q4_truncate -> truncate() returns False and keeps _fed_ids intact!
