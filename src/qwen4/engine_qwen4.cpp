@@ -17,6 +17,17 @@
 namespace yskn_q4 {
 namespace {
 
+#if !defined(YSKN_HIP_RDNA4)
+// Opt in once per process; HIP keeps its existing prefill scheduling and staging.
+bool ple_pipeline_on() {
+  static const bool on = [] {
+    const char* v = std::getenv("YSKN_Q4_PLE_PIPELINE");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  return on;
+}
+#endif
+
 inline void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -619,6 +630,14 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
         ple_e4m3_lut_[b] = ple_e4m3_host(static_cast<uint8_t>(b)) * ph.weight_scale;
       }
       host_ple_bytes_ = f32_bytes + f16_bytes;
+#if !defined(YSKN_HIP_RDNA4)
+      ple_pipeline_ = ple_pipeline_on();
+      if (ple_pipeline_) {
+        ck(cudaMallocHost(&h_ple_stage_next_f32_, f32_bytes), "cudaMallocHost PLE mmap next f32 stage");
+        ck(cudaMallocHost(&h_ple_stage_next_h_, f16_bytes), "cudaMallocHost PLE mmap next f16 stage");
+        host_ple_bytes_ += f32_bytes + f16_bytes;
+      }
+#endif
       std::printf("[EngineQwen4] Using NVMe mmap for PLE %s table (%.2f GiB file, %.2f MiB pinned staging)...\n",
                   is_ple4 ? "Q4_0" : "FP8",
                   double(tbytes) / (1024.0 * 1024.0 * 1024.0),
@@ -1087,6 +1106,16 @@ void EngineQwen4::release_resources() noexcept {
     (void)cudaFreeHost(h_ple_stage_h_);
     h_ple_stage_h_ = nullptr;
   }
+#if !defined(YSKN_HIP_RDNA4)
+  if (h_ple_stage_next_f32_) {
+    (void)cudaFreeHost(h_ple_stage_next_f32_);
+    h_ple_stage_next_f32_ = nullptr;
+  }
+  if (h_ple_stage_next_h_) {
+    (void)cudaFreeHost(h_ple_stage_next_h_);
+    h_ple_stage_next_h_ = nullptr;
+  }
+#endif
   if (h_ple_pinned_) {
     (void)cudaFreeHost(h_ple_pinned_);
     h_ple_pinned_ = nullptr;
@@ -1654,6 +1683,12 @@ void EngineQwen4::stage_ple_mmap_async(const int32_t* ids, int T) {
     ck(cudaEventSynchronize(ev_ple_stage_done_), "ple stage sync");
     ple_stage_busy_ = false;
   }
+  build_ple_host(ids, T, ple_ctx2_h_[0], ple_ctx2_h_[1], h_ple_stage_f32_, h_ple_stage_h_);
+  upload_ple_host_async(T, h_ple_stage_f32_, h_ple_stage_h_);
+}
+
+void EngineQwen4::build_ple_host(const int32_t* ids, int T, int32_t ctx_prev2, int32_t ctx_prev1,
+                                 float* dst_f32, uint16_t* dst_h) const {
   const uint8_t* table = ple_mmap_.base + 512;
   const int32_t eos = ple_meta_.eos_id;
   const uint64_t m0 = uint64_t(ple_meta_.mult[0]);
@@ -1663,8 +1698,8 @@ void EngineQwen4::stage_ple_mmap_async(const int32_t* ids, int T) {
 
   for (int t = 0; t < T; ++t) {
     const int32_t c0 = ids[t];
-    int32_t c1 = (t >= 1) ? ids[t - 1] : ple_ctx2_h_[1];
-    int32_t c2 = (t >= 2) ? ids[t - 2] : ((t == 1) ? ple_ctx2_h_[1] : ple_ctx2_h_[0]);
+    int32_t c1 = (t >= 1) ? ids[t - 1] : ctx_prev1;
+    int32_t c2 = (t >= 2) ? ids[t - 2] : ((t == 1) ? ctx_prev1 : ctx_prev2);
     if (c1 == eos) {
       c1 = eos;
       c2 = eos;
@@ -1674,8 +1709,8 @@ void EngineQwen4::stage_ple_mmap_async(const int32_t* ids, int T) {
     const uint64_t base_mix = (uint64_t(uint32_t(c0)) * m0) ^ (uint64_t(uint32_t(c1)) * m1);
     const uint64_t mix_tri = base_mix ^ (uint64_t(uint32_t(c2)) * m2);
 
-    float* out_f = h_ple_stage_f32_ + size_t(t) * 2048u;
-    uint16_t* out_h = h_ple_stage_h_ + size_t(t) * 2048u;
+    float* out_f = dst_f32 + size_t(t) * 2048u;
+    uint16_t* out_h = dst_h + size_t(t) * 2048u;
 
     for (int h = 0; h < 16; ++h) {
       const uint64_t mixed = (h < 8) ? base_mix : mix_tri;
@@ -1711,10 +1746,12 @@ void EngineQwen4::stage_ple_mmap_async(const int32_t* ids, int T) {
       }
     }
   }
+}
 
-  ck(cudaMemcpyAsync(d_ple_emb_, h_ple_stage_f32_, size_t(T) * 2048u * sizeof(float),
+void EngineQwen4::upload_ple_host_async(int T, const float* src_f32, const uint16_t* src_h) {
+  ck(cudaMemcpyAsync(d_ple_emb_, src_f32, size_t(T) * 2048u * sizeof(float),
                      cudaMemcpyHostToDevice, st_), "ple mmap H2D f32");
-  ck(cudaMemcpyAsync(d_ple_emb_h_, h_ple_stage_h_, size_t(T) * 2048u * sizeof(uint16_t),
+  ck(cudaMemcpyAsync(d_ple_emb_h_, src_h, size_t(T) * 2048u * sizeof(uint16_t),
                      cudaMemcpyHostToDevice, st_), "ple mmap H2D f16");
   ck(cudaEventRecord(ev_ple_stage_done_, st_), "rec ple_stage_done");
   ple_stage_busy_ = true;
@@ -3259,6 +3296,34 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   int appended_off = 0;
 #if defined(YSKN_HIP_RDNA4)
   int pf_chunk_idx = 0;
+#else
+  const bool pipeline_ple = ple_is_mmap_ && ple_pipeline_;
+  float* const ple_f32[2] = {h_ple_stage_f32_, h_ple_stage_next_f32_};
+  uint16_t* const ple_h[2] = {h_ple_stage_h_, h_ple_stage_next_h_};
+  int ple_slot = 0;
+  int ple_ready_off = -1, ple_ready_T = 0;
+  int32_t ple_ready_ctx2 = 0, ple_ready_ctx1 = 0;
+  auto ple_chunk_T = [&](int chunk_pos, int chunk_off) {
+    const int chunk_cap = (chunk_pos + kTmax > 2051) ? idx_chunk_cap : kTmax;
+    return std::min(std::min(chunk_cap, loop_chunk_cap), N - chunk_off);
+  };
+  auto prepare_ple = [&](int chunk_off, int chunk_T) {
+    build_ple_host(ids + chunk_off, chunk_T, ple_ctx2_h_[0], ple_ctx2_h_[1],
+                   ple_f32[ple_slot], ple_h[ple_slot]);
+    ple_ready_off = chunk_off;
+    ple_ready_T = chunk_T;
+    ple_ready_ctx2 = ple_ctx2_h_[0];
+    ple_ready_ctx1 = ple_ctx2_h_[1];
+  };
+  if (pipeline_ple && N > 0) {
+    check_prefill_cancel();
+    // A may still be the source of a previous decode/verify staging upload.
+    if (ple_stage_busy_) {
+      ck(cudaEventSynchronize(ev_ple_stage_done_), "ple stage sync");
+      ple_stage_busy_ = false;
+    }
+    prepare_ple(0, ple_chunk_T(pos_, 0));
+  }
 #endif
   while (off < N) {
     check_prefill_cancel();
@@ -3281,6 +3346,17 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     {
       ck(cudaMemcpyAsync(d_pos0_, &pos_, sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill pos0");
     }
+#if !defined(YSKN_HIP_RDNA4)
+    if (pipeline_ple) {
+      // Recheck the actual chunk after cancellation/checkpoint handling. A stale
+      // prediction is discarded, not partially reused, even if its T matches.
+      if (ple_ready_off != off || ple_ready_T != T ||
+          ple_ready_ctx2 != ple_ctx2_h_[0] || ple_ready_ctx1 != ple_ctx2_h_[1]) {
+        prepare_ple(off, T);
+      }
+      upload_ple_host_async(T, ple_f32[ple_slot], ple_h[ple_slot]);
+    } else
+#endif
     if (ple_is_mmap_) stage_ple_mmap_async(ids + off, T);
     forward_tokens(T, is_last, is_last ? out_chk : nullptr);
     ck(cudaGetLastError(), "prefill forward_tokens");
@@ -3304,6 +3380,17 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     pos_ += T;
     off += T;
     if (!is_last) {
+#if !defined(YSKN_HIP_RDNA4)
+      if (pipeline_ple) {
+        // GPU is executing the current chunk. Build only into the other pair:
+        // its previous H2D (two chunks ago) completed at the preceding chunk
+        // sync. The current pair is reusable only AFTER the sync below.
+        ple_slot ^= 1;
+        // The unmodified context update above is also correct for T==1 and
+        // continuation at pos_>0; never read ids[off-2] across the prompt start.
+        prepare_ple(off, ple_chunk_T(pos_, off));
+      }
+#endif
 #if defined(YSKN_HIP_RDNA4)
       if (!ple_is_mmap_) {
         // 1-chunk-behind pipelining: keep next chunk queued without draining GPU, still cancel-responsive

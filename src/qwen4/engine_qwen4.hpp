@@ -1767,6 +1767,9 @@ class EngineQwen4 {
   void release_resources() noexcept;
   void sync_streams_quiescent();
   int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk, bool capture_prompt_ckpt);
+  void build_ple_host(const int32_t* ids, int T, int32_t ctx_prev2, int32_t ctx_prev1,
+                      float* dst_f32, uint16_t* dst_h) const;
+  void upload_ple_host_async(int T, const float* src_f32, const uint16_t* src_h);
   void stage_ple_mmap_async(const int32_t* ids, int T);
   void materialize_logits();
   template <class F> void state_segments(F&& f) const;
@@ -1843,6 +1846,11 @@ class EngineQwen4 {
   uint64_t ple_total_rows_ = 0;
   float* h_ple_stage_f32_ = nullptr;        // [kTmax, 2048] pinned staging for PLE_MMAP (4 MiB)
   uint16_t* h_ple_stage_h_ = nullptr;       // [kTmax, 2048] pinned staging for PLE_MMAP (2 MiB, IEEE f16)
+#if !defined(YSKN_HIP_RDNA4)
+  bool ple_pipeline_ = false;              // opt-in prefill CPU/GPU overlap, mmap only
+  float* h_ple_stage_next_f32_ = nullptr;   // second pinned pair, allocated only with pipeline enabled
+  uint16_t* h_ple_stage_next_h_ = nullptr;
+#endif
   cudaEvent_t ev_ple_stage_done_ = nullptr;
   bool ple_stage_busy_ = false;
   float ple_e4m3_lut_[256] = {};

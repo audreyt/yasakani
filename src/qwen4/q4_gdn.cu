@@ -1355,14 +1355,10 @@ void launch_q4_gdn_prefill_chunk64(
     return;
   }
 #endif
+  // Z is not copied: the gated norm reads it straight from qkvz (z_buf stays unused, as on HIP).
+  (void)z_buf;
   launch_q4_gdn_conv_prep_fast(qkvz, ab, conv_w, conv_state, A_log, dt_bias,
-                               q_buf, k_buf, v_buf,
-#if defined(YSKN_HIP_RDNA4)
-                               nullptr,
-#else
-                               z_buf,
-#endif
-                               beta_buf, g_buf, T, s);
+                               q_buf, k_buf, v_buf, /*z_out=*/nullptr, beta_buf, g_buf, T, s);
   launch_q4_gdn_state_chunk64(q_buf, k_buf, v_buf, beta_buf, g_buf, S_state, core_out,
                               T, wy_handle->ws, s, /*force_min_chunk_T=*/64,
 #if defined(YSKN_HIP_RDNA4)
