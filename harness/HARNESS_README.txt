@@ -1,4 +1,4 @@
-YASAKANI harness 0.7.3
+YASAKANI harness 0.7.4
 ======================
 
 日本語
@@ -12,7 +12,7 @@ YASAKANI harness 0.7.3
 YASAKANI は DeepSeek 社とは関係のない個人の開発で、この組み合わせは公式の物ではありません。
 
 使い方
-  1. 先に、クイックスタート（yasakani-quickstart-0.7.3.zip の START.cmd）を最後まで済ませます。
+  1. 先に、クイックスタート（yasakani-quickstart-0.7.4.zip の START.cmd）を最後まで済ませます。
   2. この zip を、クイックスタートのフォルダーの中か、その隣に展開します（英数字だけの場所）。
   3. START_HARNESS.cmd をダブルクリックします。ブラウザーに画面が開きます。
      （作業フォルダーを指定する時は `--workspace フォルダー`、モデルを選ぶ時は `--model 名前` を付けられます。）
@@ -82,7 +82,7 @@ used unchanged. YASAKANI adds a settings file, a local loopback relay, and a Jap
 YASAKANI is an independent project, not affiliated with DeepSeek; this combination is not an official product.
 
 How to use
-  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.7.3.zip), to the end.
+  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.7.4.zip), to the end.
      (You can also start DeepSeek Harness directly from the "Agent" tab of the quickstart browser page.)
   2. Unpack this zip into the quickstart folder or next to it (a plain ASCII path).
   3. Double-click START_HARNESS.cmd. The screen opens in your browser.

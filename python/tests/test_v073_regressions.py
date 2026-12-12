@@ -1428,11 +1428,11 @@ class PartBRuntimeGeneralizationBugfixTests(unittest.TestCase):
         self.assertEqual([t["function"]["name"] for t in norm_p.tools], ["beta"])
 
     def test_part_c_version_073_parity(self) -> None:
-        self.assertEqual(yasakani.__version__, "0.7.3")
+        self.assertEqual(yasakani.__version__, "0.7.4")
         QS = _load_module("_qs_v073_ver", REPO_ROOT / "quickstart" / "quickstart.py")
         H = _load_module("_h_v073_ver", REPO_ROOT / "harness" / "harness_files" / "harness.py")
-        self.assertEqual(QS.QS_VERSION, "0.7.3")
-        self.assertEqual(H.HARNESS_VERSION, "0.7.3")
+        self.assertEqual(QS.QS_VERSION, "0.7.4")
+        self.assertEqual(H.HARNESS_VERSION, "0.7.4")
 
 
 if __name__ == "__main__":

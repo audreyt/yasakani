@@ -110,15 +110,15 @@ class PackagingAndSafetyTests(unittest.TestCase):
                 self.assertLess(p.stat().st_size, QS.MAX_START_FILE, p.name)
 
     def test_version_constants(self):
-        self.assertEqual(QS.QS_VERSION, "0.7.3")
-        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.7.3-win-x64.zip")
-        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.3/" + QS.ENGINE_ZIP)
-        self.assertEqual(QS.HARNESS_VERSION, "0.7.3")
-        self.assertEqual(QS.HARNESS_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.3/yasakani-harness-0.7.3.zip")
+        self.assertEqual(QS.QS_VERSION, "0.7.4")
+        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.7.4-win-x64.zip")
+        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.4/" + QS.ENGINE_ZIP)
+        self.assertEqual(QS.HARNESS_VERSION, "0.7.4")
+        self.assertEqual(QS.HARNESS_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.4/yasakani-harness-0.7.4.zip")
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")
         self.assertEqual(QS.LOOP_MAX, 3)
         readme = README_PATH.read_text(encoding="utf-8")
-        self.assertIn("YASAKANI quickstart 0.7.3", readme)
+        self.assertIn("YASAKANI quickstart 0.7.4", readme)
         self.assertIn("Qwen4-35B-A3B", readme)
 
     def test_csp_and_zero_external_assets(self):
@@ -481,7 +481,7 @@ class IntegratedDshZeroTelemetryTests(unittest.TestCase):
         if not hpy.is_file():
             self.skipTest("harness.py not next to quickstart in isolated packaging tree")
         txt = hpy.read_text(encoding="utf-8")
-        self.assertIn('HARNESS_VERSION = "0.7.3"', txt)
+        self.assertIn('HARNESS_VERSION = "0.7.4"', txt)
         self.assertIn('denv["DSH_TELEMETRY_DISABLED"] = "1"', txt)
         self.assertIn('"--loop"', txt)
         for pid in QS.DSH_DISABLED_PLUGINS:

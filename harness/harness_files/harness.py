@@ -11,7 +11,7 @@ It starts two programs and stops them together:
 
 The folder of the quickstart (engine, Python environment, model) is used as it is; run START.cmd of the quickstart once before
 this.  That folder is looked for where START_HARNESS.cmd is, in the folder above it and in the folders next to it (or name it
-with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.7.3 recommended).
+with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.7.4 recommended).
 Nothing of the quickstart is changed.
 DeepSeek Harness is installed on first use from the npm registry (exactly the packages of dsh.package-lock.json, each checked
 against its checksum).  If the PC has no Node.js 24 or newer, Node.js is fetched from nodejs.org into the harness folder.
@@ -53,7 +53,7 @@ except ImportError:
 
 _HARNESS_CATALOG = _mc.build_harness_projection() if _mc is not None else None
 
-HARNESS_VERSION = "0.7.3"
+HARNESS_VERSION = "0.7.4"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
 DSH_SOURCE = "https://github.com/deepseek-ai/deepseek-harness"

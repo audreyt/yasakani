@@ -97,10 +97,10 @@ class Qwen4V2SpecAndPlannerTests(unittest.TestCase):
     }
 
     def test_version_and_v2_manifest_parity(self):
-        self.assertEqual(yasakani.__version__, "0.7.3")
+        self.assertEqual(yasakani.__version__, "0.7.4")
         if QS is None:
             self.skipTest("quickstart/quickstart.py not found")
-        self.assertEqual(QS.QS_VERSION, "0.7.3")
+        self.assertEqual(QS.QS_VERSION, "0.7.4")
         for fn, (size_b, sha, w_gib, pcode, pslug, target_ctx, legacy_fn) in self.EXPECTED_V2_FILES.items():
             self.assertEqual(QS.QWEN4_HF_FILES[fn], (size_b, sha), fn)
             self.assertEqual(qplan.PROFILES[pcode].default_weights_file, fn)

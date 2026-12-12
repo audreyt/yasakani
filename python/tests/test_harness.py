@@ -72,7 +72,7 @@ def _make_mock_backend(handler_cls):
 
 class PackagingAndMetadataTests(unittest.TestCase):
     def test_version_and_disabled_plugins(self):
-        self.assertEqual(H.HARNESS_VERSION, "0.7.3")
+        self.assertEqual(H.HARNESS_VERSION, "0.7.4")
         for pid in (
             "session-title-llm",
             "otel",
@@ -109,8 +109,8 @@ class PackagingAndMetadataTests(unittest.TestCase):
 
     def test_harness_readme_updated_to_063(self):
         txt = README_TXT.read_text(encoding="utf-8")
-        self.assertIn("YASAKANI harness 0.7.3", txt)
-        self.assertIn("yasakani-quickstart-0.7.3.zip", txt)
+        self.assertIn("YASAKANI harness 0.7.4", txt)
+        self.assertIn("yasakani-quickstart-0.7.4.zip", txt)
         self.assertNotIn("0.5.2", txt)
         self.assertIn("Qwen4-35B-A3B", txt)
         self.assertIn("yskn_qwen4.dll", txt)

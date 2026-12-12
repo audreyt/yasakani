@@ -1025,7 +1025,7 @@ and is named in the note on ignored settings.
 A second pair of pinned host buffers uses 6 MiB more RAM. The pipeline is off by default; absent or `0` keeps the existing scheduling.
 Other PLE modes ignore it. In interleaved A/B runs (3 pairs, median of 3 repetitions), prompt reading was 1.2 to 2.2 % faster on an
 RTX 3090 24 GB with all weights in VRAM (4K and 16K tokens); on an RTX 3060 12 GB, with the same change on top of the
-host-RAM expert layers of #75 (15 layers), 0.6 to 1.1 % faster.
+host-RAM expert layers (`--host-expert-layers 15`), 0.6 to 1.1 % faster.
 Logit SHA-256 hashes matched bit for bit with the variable absent, `0` and `1` in 14 cases, including continuation after decode.
 Not tested: Windows, HIP (unchanged), other GPUs, and PLE modes other than `mmap` (the variable has no effect there).
 
