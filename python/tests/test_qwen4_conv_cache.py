@@ -205,7 +205,7 @@ class TestQwen4EngineState(unittest.TestCase):
             buf = eng.host_buffer(eng.state_bytes())
             n = eng.save_state(buf)
             mock.fail_restore_code = qnat.STATUS_ERR_CUDA
-            with self.assertRaises(qnat.Qwen4Error):
+            with self.assertRaisesRegex(qnat.Qwen4Error, "yskn_q4_state_restore.*simulated CUDA failure"):
                 eng.restore_state(buf, n, A, None)
             self.assertEqual(eng.fed_ids, ())
             self.assertEqual(eng.position(), 0)
@@ -243,6 +243,46 @@ class TestQwen4ConvCache(unittest.TestCase):
             self.assertEqual((nxt, cached), (_alone(A + [1, 2]), 0))
             self.assertEqual(mock.stats["state_save"], 0)
             self.assertEqual(mock.stats["state_restore"], 0)
+
+    def test_truncate_failure_raises_before_prefilling_or_caching_partial_state(self):
+        target = 6
+        prompt = A[:target] + [99]
+        for op in ("truncate", "read_prompt"):
+            for code in (qnat.STATUS_ERR_IO, qnat.STATUS_ERR_CUDA):
+                with self.subTest(op=op, code=code):
+                    mock = StateMockDll()
+                    eng, cache = self._cached_engine(mock)
+                    with eng:
+                        eng.read_prompt(B)
+                        eng.read_prompt(A)
+                        before = dict(mock.stats)
+                        self.assertEqual(cache.saved_tokens(), [tuple(B)])
+                        mock.fail_truncate_code = code
+                        with self.assertRaisesRegex(
+                            qnat.Qwen4Error, rf"yskn_q4_truncate failed \(code {code}\).*checkpoint restore copy failure"
+                        ):
+                            getattr(eng, op)(target if op == "truncate" else prompt)
+                        self.assertEqual(eng.fed_ids, ())
+                        self.assertIsNone(eng._last_pred)
+                        self.assertEqual(eng.position(), 0)
+                        self.assertEqual(mock.stats["truncate"], before["truncate"] + 1)
+                        self.assertEqual(mock.stats["reset"], before["reset"] + 1)
+                        for call in ("prefill", "state_bytes", "state_save", "state_restore"):
+                            self.assertEqual(mock.stats[call], before[call], call)
+                        self.assertEqual(cache.saved_tokens(), [tuple(B)])
+                        self.assertEqual(eng.read_prompt(prompt), (_alone(prompt), 0))
+                        self.assertEqual(eng.step(9), _alone(prompt + [9]))
+
+    def test_unsupported_checkpoint_can_save_the_outgoing_conversation(self):
+        mock = StateMockDll(support_truncate=False)
+        eng, cache = self._cached_engine(mock)
+        with eng:
+            eng.read_prompt(A)
+            prompt = A[:6] + [99]
+            self.assertEqual(eng.read_prompt(prompt), (_alone(prompt), 0))
+            self.assertEqual(mock.stats["truncate"], 1)
+            self.assertEqual(cache.saved_tokens(), [tuple(A)])
+            self.assertEqual(eng.read_prompt(A + [9]), (_alone(A + [9]), len(A)))
 
     def test_two_conversations_alternate_and_the_one_that_returns_reads_only_its_new_part(self):
         mock = StateMockDll(support_truncate=False)
@@ -375,11 +415,44 @@ class TestQwen4ConvCache(unittest.TestCase):
         eng, cache = self._cached_engine(mock)
         with eng:
             eng.read_prompt(A)
+            eng.read_prompt(A[:2] + B[2:])
+            self.assertIn(tuple(A), cache.saved_tokens())
+            mock.fail_restore_code = qnat.STATUS_ERR_CUDA
+            prompt = A + [1]
+            self.assertEqual(eng.read_prompt(prompt), (_alone(prompt), 0))
+            self.assertEqual(eng.fed_ids, tuple(prompt))
+            self.assertEqual(eng.position(), len(prompt))
+            self.assertEqual(cache.stats["restore_errors"], 1)
+
+    def test_cache_restore_with_failed_recovery_requires_reset_before_reuse(self):
+        mock = StateMockDll()
+        eng, cache = self._cached_engine(mock)
+        with eng:
+            eng.read_prompt(A)
             eng.read_prompt(B)
             mock.fail_restore_code = qnat.STATUS_ERR_CUDA
-            nxt, cached = eng.read_prompt(A + [1])
-            self.assertEqual((nxt, cached), (_alone(A + [1]), 0))
-            self.assertEqual(eng.fed_ids, tuple(A + [1]))
+            mock.fail_reset = True
+            before = dict(mock.stats)
+            with self.assertRaisesRegex(qnat.Qwen4Error, "simulated CUDA failure.*simulated reset device failure"):
+                eng.read_prompt(A + [1])
+            self.assertEqual(eng.fed_ids, ())
+            self.assertEqual(mock.stats["reset"], before["reset"] + 1)
+            self.assertEqual(mock.stats["prefill"], before["prefill"])
+            self.assertEqual(cache.saved_tokens(), [tuple(B)])
+            saved = cache.find(B)
+            for call, args in (
+                (eng.save_state, (saved.buf,)),
+                (eng.restore_state, (saved.buf, saved.n, B, None)),
+                (eng.read_prompt, (B,)),
+            ):
+                with self.assertRaisesRegex(qnat.Qwen4Error, "Reset or reopen"):
+                    call(*args)
+            self.assertEqual(mock.stats["state_save"], before["state_save"] + 1)
+            self.assertEqual(mock.stats["state_restore"], before["state_restore"] + 1)
+            mock.fail_restore_code = None
+            mock.fail_reset = False
+            eng.reset()
+            self.assertEqual(eng.read_prompt(B), (_alone(B), len(B)))
 
     def test_off_without_the_library_entries(self):
         mock = StateMockDll(support_state=False, support_truncate=False)

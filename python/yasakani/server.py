@@ -1114,6 +1114,8 @@ def make_handler(state: ApiState):
             eng = None
             closed = [False]
             cancel_lock = threading.Lock()
+            cancel_started = [False]                             # trigger_cancel is calling engine.cancel() (watchdog thread)
+            cancel_done = threading.Event()                      # ... and has returned
 
             def is_client_gone() -> bool:
                 if disconnected.is_set():
@@ -1128,15 +1130,19 @@ def make_handler(state: ApiState):
                     if disconnected.is_set():
                         return
                     disconnected.set()
+                    cancel_started[0] = True
                 target = eng if eng is not None else getattr(runner, "engine", None)
                 _ec = getattr(target, "cancel", None)
                 if not callable(_ec) and eng is None:
                     _ec = getattr(runner, "cancel", None)
-                if callable(_ec):
-                    try:
-                        _ec()
-                    except Exception:
-                        pass
+                try:
+                    if callable(_ec):
+                        try:
+                            _ec()
+                        except Exception:
+                            pass
+                finally:
+                    cancel_done.set()
 
             if sched is not None:
                 from .sched import ScheduledEngine
@@ -1290,6 +1296,25 @@ def make_handler(state: ApiState):
                         except Exception:
                             pass
 
+            def _client_gone_single_engine() -> None:
+                """One request at a time, cut by its client once it ran: an engine that can tell its state is whole after the cut
+                (``keep_after_disconnect``) keeps the conversation, so that the next request continues it or rolls it back instead
+                of reading it all again; any other engine (or a doubt) is reset as before.  The request's watchdog has stopped
+                (its ``with`` block is over) and a cancel it started must have returned, so that no late cancel reaches the
+                engine after the check; if it has not, the engine is reset."""
+                if eng is None and ran[0]:
+                    _keep = getattr(getattr(runner, "engine", None), "keep_after_disconnect", None)
+                    if callable(_keep):
+                        with cancel_lock:
+                            disconnected.set()                   # from here on trigger_cancel does nothing
+                        if not cancel_started[0] or cancel_done.wait(timeout=2.0):
+                            try:
+                                if _keep():
+                                    return
+                            except Exception as ex:              # noqa: BLE001
+                                sys.stderr.write("note: keeping the conversation after a cut failed (%s): reset\n" % ex)
+                _reset_single_engine()
+
             try:
                 if responder.stream:
                     if eng is None and not getattr(responder, "defer_message_start", False):
@@ -1363,7 +1388,7 @@ def make_handler(state: ApiState):
                 generated(u)
                 if disconnected.is_set():
                     self.close_connection = True
-                    _reset_single_engine()
+                    _client_gone_single_engine()
                     return False
                 if prepared is not None:
                     state.prefix_cache.record(prepared[0])  # updates host-RAM prefix overlap metrics for /metrics
@@ -1371,8 +1396,8 @@ def make_handler(state: ApiState):
                 responder.finish(u)
                 return True
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                self.close_connection = True                   # the client went away: reset single-request engine state cleanly
-                _reset_single_engine()
+                self.close_connection = True                   # the client went away: keep the conversation if whole, else reset
+                _client_gone_single_engine()
                 return False
             except Exception as ex:                              # noqa: BLE001
                 if not isinstance(ex, RequestError):

@@ -174,6 +174,10 @@ class MockQwen4CDll:
         self.fail_prefill_code: Optional[int] = None
         self.fail_prefill_partial: int = 0
         self.fail_selfcheck_code: Optional[int] = None
+        self.fail_reset = False
+        self.fail_step = False
+        self.fail_step_draft = False
+        self.fail_truncate_code: Optional[int] = None
         self.draft_zero_tokens: bool = False
         self.last_step_draft_stop_ids: Optional[Tuple[int, ...]] = None
 
@@ -272,9 +276,13 @@ class MockQwen4CDll:
 
         def _reset(h: int) -> int:
             self.stats["reset"] += 1
+            self._set_err(b"")
             st = self._get(h)
             if st is None:
                 return qnat.STATUS_ERR_INVALID_ARG
+            if self.fail_reset:
+                self._set_err(b"simulated reset device failure")
+                return qnat.STATUS_ERR_CUDA
             st.pos = 0
             st.fed.clear()
             st.cancelled = False
@@ -320,6 +328,9 @@ class MockQwen4CDll:
             st.fed.append(int(tok_id))
             st.pos += 1
             nxt = st._compute_next()
+            if self.fail_step:
+                self._set_err(b"simulated step token copy failure")
+                return qnat.STATUS_ERR_CUDA
             if out_next:
                 out_next[0] = nxt
             return qnat.STATUS_OK
@@ -366,6 +377,9 @@ class MockQwen4CDll:
                 if k + 1 < want and st.pos < st.max_ctx:
                     st.fed.append(nxt)
                     st.pos += 1
+            if self.fail_step_draft:
+                self._set_err(b"simulated draft token copy failure")
+                return qnat.STATUS_ERR_CUDA
             for i, tid in enumerate(emitted):
                 out_toks[i] = int(tid)
             n_acc = max(0, len(emitted) - 1) if st.draft_mode != qnat.DRAFT_NONE else 0
@@ -492,11 +506,15 @@ class MockQwen4CDll:
             if st is None:
                 return qnat.STATUS_ERR_INVALID_ARG
             if not self.support_truncate:
+                self._set_err(b"no matching recurrent checkpoint")
                 return qnat.STATUS_ERR_UNSUPPORTED
             if new_pos < 0 or new_pos > st.pos:
                 return qnat.STATUS_ERR_INVALID_ARG
             st.fed = st.fed[: int(new_pos)]
             st.pos = int(new_pos)
+            if self.fail_truncate_code is not None:
+                self._set_err(b"simulated checkpoint restore copy failure")
+                return self.fail_truncate_code
             return qnat.STATUS_OK
 
         def _set_sampling(h: int, temp: float, top_p: float, top_k: int, min_p: float, seed: int) -> int:
@@ -1220,14 +1238,127 @@ class TestCAbiAndNativeWrapper(unittest.TestCase):
             self.assertEqual(mock.stats["truncate"], 1)
             self.assertEqual(mock.stats["prefill_tokens"], 9)
 
-        # Without truncate supported -> cleanly resets and prefills on divergence
-        mock_notr = MockQwen4CDll(script=[900, 901, 902], support_truncate=False)
-        lib_notr = qnat.Qwen4NativeLib(cdll=mock_notr)
-        with qnat.Qwen4Engine("m.yq4", "p.ple8", max_ctx=4096, lib=lib_notr) as eng2:
-            eng2.read_prompt([1, 2, 3, 4])
-            _, cached = eng2.read_prompt([1, 2, 99])
-            self.assertEqual(cached, 0)
-            self.assertGreaterEqual(mock_notr.stats["reset"], 1)
+        for export_present in (True, False):
+            with self.subTest(export_present=export_present):
+                mock_notr = MockQwen4CDll(script=[900, 901], support_truncate=False)
+                if not export_present:
+                    del mock_notr.yskn_q4_truncate
+                lib_notr = qnat.Qwen4NativeLib(cdll=mock_notr)
+                with qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib_notr) as eng:
+                    eng.read_prompt([1, 2, 3, 4])
+                    resets = mock_notr.stats["reset"]
+                    self.assertFalse(eng.truncate(2))
+                    self.assertEqual(eng.fed_ids, (1, 2, 3, 4))
+                    self.assertEqual(eng.position(), 4)
+                    self.assertEqual(eng.read_prompt([1, 2, 3, 4]), (900, 4))
+                    self.assertEqual(mock_notr.stats["reset"], resets)
+                    self.assertEqual(eng.read_prompt([1, 2, 99]), (900, 0))
+                    self.assertEqual(eng.fed_ids, (1, 2, 99))
+                    self.assertEqual(eng.position(), 3)
+                    self.assertEqual(mock_notr.stats["reset"], resets + 1)
+                    self.assertEqual(mock_notr.stats["truncate"], 2 if export_present else 0)
+
+    def test_selfcheck_leaves_the_same_frontier_as_a_fresh_engine(self):
+        def predict(st, logits):
+            token = sum(st.fed) % 1000
+            logits[token] = 12.0
+            return token
+
+        dll = MockQwen4CDll(logits_hook=predict)
+        lib = qnat.Qwen4NativeLib(cdll=dll)
+        for use_graph in (False, True):
+            with self.subTest(use_graph=use_graph):
+                with (qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib, use_graph=use_graph) as eng,
+                      qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib, use_graph=use_graph) as fresh):
+                    eng.prefill([10, 20])
+                    eng.selfcheck([1, 2, 3], n_steps=2)
+                    self.assertEqual(eng.fed_ids, ())
+                    self.assertEqual(eng.position(), 0)
+                    self.assertIsNone(eng._last_pred)
+                    frontier = eng.prefill([99])
+                    self.assertEqual(frontier, fresh.prefill([99]))
+                    self.assertEqual(eng.step(frontier), fresh.step(frontier))
+                    self.assertEqual(eng.fed_ids, (99, frontier))
+                    self.assertEqual(eng.position(), fresh.position())
+
+    def test_step_and_draft_copy_failures_reset_the_conversation(self):
+        for op in ("step", "step_draft"):
+            for fail_reset in (False, True):
+                with self.subTest(op=op, fail_reset=fail_reset):
+                    dll = MockQwen4CDll(script=[101, 102, 103])
+                    lib = qnat.Qwen4NativeLib(cdll=dll)
+                    with qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib, draft_mode="dflash2") as eng:
+                        frontier = eng.prefill([1, 2])
+                        native = dll._instances[eng._handle]
+                        setattr(dll, f"fail_{op}", True)
+                        dll.fail_reset = fail_reset
+                        with self.assertRaisesRegex(qnat.Qwen4Error, rf"yskn_q4_{op}.*token copy failure") as ctx:
+                            getattr(eng, op)(frontier)
+                        self.assertEqual(dll.stats["reset"], 1)
+                        self.assertEqual(eng.fed_ids, ())
+                        self.assertIsNone(eng._last_pred)
+                        if fail_reset:
+                            self.assertGreater(native.pos, 2)
+                            self.assertIn("simulated reset device failure", str(ctx.exception))
+                            with self.assertRaisesRegex(qnat.Qwen4Error, "Reset or reopen"):
+                                eng.prefill([9])
+                            self.assertEqual(dll.stats["prefill"], 1)
+                            dll.fail_reset = False
+                            eng.reset()
+                        self.assertEqual(eng.position(), 0)
+                        self.assertEqual(eng.prefill([9]), 101)
+                        self.assertEqual(eng.position(), 1)
+
+    def test_draft_entry_cancellation_preserves_the_conversation(self):
+        dll = MockQwen4CDll(script=[101, 102])
+        lib = qnat.Qwen4NativeLib(cdll=dll)
+        with qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib) as eng:
+            frontier = eng.prefill([1, 2, 3])
+            eng.cancel()
+            with self.assertRaisesRegex(qnat.Qwen4Error, "yskn_q4_step_draft.*Cancelled"):
+                eng.step_draft(frontier)
+            self.assertEqual(dll.stats["reset"], 0)
+            self.assertEqual(eng.fed_ids, (1, 2, 3))
+            self.assertEqual(eng.position(), 3)
+            self.assertEqual(eng._last_pred, frontier)
+            eng.clear_cancel()
+            self.assertEqual(eng.read_prompt([1, 2, 3, 4]), (102, 3))
+            self.assertEqual(dll.stats["reset"], 0)
+
+    def test_verify_fallback_does_not_retry_failed_step_recovery(self):
+        for op, tokens, kwargs in (
+            ("verify_nll", [6, 7, 8], {"reset": False}),
+            ("verify_batch_logits", [6, 7], {"allow_fallback": True}),
+        ):
+            with self.subTest(op=op):
+                dll = MockQwen4CDll()
+                lib = qnat.Qwen4NativeLib(cdll=dll)
+                with qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib) as eng:
+                    eng.prefill([1, 2])
+                    dll.fail_step = dll.fail_reset = True
+                    with self.assertRaisesRegex(qnat.Qwen4Error, "step token copy failure.*reset device failure"):
+                        getattr(eng, op)(tokens, **kwargs)
+                    self.assertEqual(dll.stats["reset"], 1)
+                    self.assertEqual(eng.fed_ids, ())
+                    with self.assertRaisesRegex(qnat.Qwen4Error, "Reset or reopen"):
+                        eng.get_logits()
+
+    def test_failed_reset_after_selfcheck_blocks_reuse(self):
+        dll = MockQwen4CDll()
+        lib = qnat.Qwen4NativeLib(cdll=dll)
+        with qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib) as eng:
+            eng.prefill([7, 8])
+            dll.fail_reset = True
+            with self.assertRaisesRegex(qnat.Qwen4Error, "yskn_q4_reset.*simulated reset device failure"):
+                eng.selfcheck([1, 2, 3], n_steps=2)
+            self.assertEqual(dll._instances[eng._handle].pos, 4)
+            self.assertEqual(eng.fed_ids, ())
+            self.assertIsNone(eng._last_pred)
+            with self.assertRaisesRegex(qnat.Qwen4Error, "Reset or reopen"):
+                eng.read_prompt([7, 8])
+        with qnat.Qwen4Engine("m.yq4", "p.ple8", lib=lib) as reopened:
+            reopened.prefill([99])
+            self.assertEqual(reopened.position(), 1)
 
     def test_error_propagation_and_missing_exports(self):
         bad_mock = MockQwen4CDll(fail_create_msg="VRAM allocation failed: out of memory")
@@ -1264,7 +1395,7 @@ class TestCAbiAndNativeWrapper(unittest.TestCase):
             # Same for selfcheck failure
             m.fail_prefill_code = None
             m.fail_selfcheck_code = qnat.STATUS_ERR_CUDA
-            with self.assertRaises(qnat.Qwen4Error):
+            with self.assertRaisesRegex(qnat.Qwen4Error, "yskn_q4_selfcheck.*simulated selfcheck failure"):
                 eng.selfcheck([10, 20], n_steps=4)
             self.assertEqual(eng.fed_ids, ())
             self.assertEqual(eng.position(), 0)
