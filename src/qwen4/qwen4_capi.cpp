@@ -140,6 +140,21 @@ YSKN_Q4_API int32_t yskn_q4_prefill(yskn_q4_engine* e,
   }
 }
 
+YSKN_Q4_API int32_t yskn_q4_clef_features(yskn_q4_engine* e, const int32_t* ids, int32_t n_ids,
+                                          const int32_t* options, int32_t n_options,
+                                          float* hidden, float* lexical) {
+  clear_err();
+  if (!e || !e->eng || !ids || !options || !hidden || !lexical)
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid Clef buffers");
+  try {
+    cudaSetDevice(e->device);
+    e->eng->clef_features(ids, n_ids, options, n_options, hidden, lexical);
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
 YSKN_Q4_API int32_t yskn_q4_step(yskn_q4_engine* e,
                                  int32_t tok_id,
                                  int32_t use_graph,

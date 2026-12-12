@@ -1693,6 +1693,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "that came after it and are read first); then it takes the next kept place, and that conversation's next turn "
                          "reads it again.  auto (the default, or $YASAKANI_MAX_WAIT): as long as reading the kept conversation again "
                          "takes, and 0.25 seconds.  Only the time in which next turns alone stood in its way counts")
+    sp.add_argument("--clef-adapter", metavar="DIR",
+                    help="Qwen4: use a local Clef-2 joint head for text /v1/systemone requests (requires yasakani[clef])")
     sp.add_argument("--conv-cache-mib", type=int, default=None, metavar="MIB",
                     help="host memory (pinned) that keeps conversations of 1024 tokens or more when another request takes the "
                          "engine, so that their next turn continues them (restored bit for bit) instead of reading them again; "

@@ -260,6 +260,7 @@ class ServerConfig:
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         self.default_seed = None if default_seed is None else int(default_seed)
         self.steer_specs: Tuple[str, ...] = tuple(str(x) for x in (steer_specs or ()))
+        self.clef_adapter = None
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
                 default_thinking_budget = int(os.environ.get("YASAKANI_THINKING_BUDGET") or 0)
@@ -1027,7 +1028,8 @@ def make_handler(state: ApiState):
                 try:
                     with state.gen_lock:
                         if path == "/v1/systemone":
-                            result = systemone.run_systemone(runner, body, model_id=cfg.model_id)
+                            result = systemone.run_systemone(runner, body, model_id=cfg.model_id,
+                                                             clef_adapter=cfg.clef_adapter)
                         else:
                             result = clairic.run_clairic(runner, body, model_id=cfg.model_id)
                 except systemone.SystemOneValidationError as ex:

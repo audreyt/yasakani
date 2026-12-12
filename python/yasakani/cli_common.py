@@ -180,6 +180,8 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
     "loop_omega": _opt("--loop-omega", "loop_omega", _F_LOOP, _C_SCB, "LOOPthinking is for Qwen3.8-27B and Qwen4-35B-A3B models only"),
     "loop_adapter": _opt("--loop-adapter", "loop_adapter", _F_LOOP, _C_SCB, "LOOPthinking is for Qwen3.8-27B and Qwen4-35B-A3B models only"),
     "loop_all_tokens": _opt("--loop-all-tokens", "loop_all_tokens", _F_LOOP, _C_SCB, "LOOPthinking is for Qwen3.8-27B and Qwen4-35B-A3B models only", default=False),
+    "clef_adapter": _opt("--clef-adapter", "clef_adapter", _F_Q4, _C_SERVE,
+                         "the Clef-2 adapter requires Qwen4-35B-A3B"),
     # Directional steering (Qwen4 only)
     "steer": _opt(
         "--steer", "steer", _F_Q4, _C_SCB, "directional steering is for Qwen4-35B-A3B models only",

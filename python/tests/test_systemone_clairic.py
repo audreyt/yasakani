@@ -514,6 +514,28 @@ class TestSystemOneAndClairic(unittest.TestCase):
         self.assertIsNone(mm_res["answers"]["phone"]["value"])
         self.assertGreater(mm_res["answers"]["phone"]["p_null"], 0.9)
 
+    def test_clef_resets_native_state_after_failure(self):
+        engine = object.__new__(qn.Qwen4Engine)
+        engine._lock = threading.RLock()
+        engine.max_ctx = 32
+        engine._handle = 1
+        engine._need_open = Mock()
+        engine._fed_ids = [9]
+        resets = []
+
+        def fail(*args):
+            self.assertEqual(engine.fed_ids, ())
+            engine._fed_ids.append(42)
+            raise RuntimeError("prefill failed")
+
+        engine._f = {"yskn_q4_reset": lambda handle: resets.append(handle) or 0,
+                     "yskn_q4_clef_features": fail}
+        with self.assertRaisesRegex(RuntimeError, "prefill failed"):
+            engine.clef_features([1, 2], [2])
+        self.assertEqual(engine.fed_ids, ())
+        self.assertEqual(resets, [1, 1])
+        engine._handle = None
+
     def test_http_routes_and_error_codes(self):
         tok = _MiniTok()
         runner = _MockRunner(tok, self._make_scorer(), json_fn=lambda p: {"due": "2026-11-02"})
@@ -569,7 +591,24 @@ class TestSystemOneAndClairic(unittest.TestCase):
             self.assertEqual(code, 422)
             self.assertIn("detail", data)
 
-            # Valid /v1/extract
+            cfg.clef_adapter = Mock()
+            cfg.clef_adapter.score.return_value = ({"q": [0.25, 0.75], "ok": [0.9, 0.1]}, 123)
+            record = {"state": {"invoice": 1}, "questions": {
+                "q": {"type": "choice", "instructions": "pick", "criteria": {"z": "last", "a": "first"}},
+                "ok": {"type": "noul", "instructions": "valid?"},
+            }}
+            code, data, _ = req("POST", "/v1/systemone", record)
+            self.assertEqual(code, 200)
+            self.assertEqual(data["answers"]["q"]["choice"], "a")
+            self.assertEqual(data["answers"]["ok"]["noul"], 0.9)
+            self.assertEqual(data["usage"], {"input_tokens": 123, "output_tokens": 0})
+            for override, status in (({"questions": {}}, 422), ({"debias": "reverse"}, 400),
+                                     ({"videos": ["unsupported"]}, 400)):
+                code, _, _ = req("POST", "/v1/systemone", {**record, **override})
+                self.assertEqual(code, status)
+            cfg.clef_adapter.score.assert_called_once()
+
+            # Valid /v1/extract still uses the original scorer.
             code, data, _ = req(
                 "POST",
                 "/v1/extract",
@@ -581,6 +620,7 @@ class TestSystemOneAndClairic(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertEqual(data["answers"]["due"]["value"], "2026-11-02")
+            cfg.clef_adapter.score.assert_called_once()
         finally:
             srv.shutdown()
             srv.server_close()

@@ -2141,7 +2141,7 @@ void EngineQwen4::run_out_hc_combine(const Q4Weight& w_out, const float* act_f32
                                      const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped,
                                      int layer_idx, bool verify_mode) {
   const int ver_cap = verify_mode ? kVerMaxT : 8;
-  const bool do_steer = (layer_idx >= 0 && steer_.has_attn(layer_idx));
+  const bool do_steer = (!scoring_ && layer_idx >= 0 && steer_.has_attn(layer_idx));
   // LNORD with output rotation (gdn.out / qsa.o in P2/P3/P4): 128-CTA LNORD GEMV (PDL!) + 1x-FWHT 512-thr float4 HC_combine_norm!
   if (is_lnord_dtype(w_out.dtype) && w_out.sg_out != nullptr && w_out.rows == H_) {
     const bool pdl_lno = use_pdl || ((q4_get_pdl_mask() & 8) != 0);
@@ -2799,7 +2799,7 @@ void EngineQwen4::run_decoder_layer(
   if (T == 1 && xcache_.S > 0 && lid >= xcache_.L0 && lw.moe_is_lnord) {
     launch_q4_xcache_resolve_fill(xcache_, lid - xcache_.L0, d_eid_, st_);
   }
-  const bool do_steer_ffn = steer_.has_ffn(lid);
+  const bool do_steer_ffn = !scoring_ && steer_.has_ffn(lid);
   const bool overlap_sh_q8 =
       (!do_steer_ffn && lw.moe_is_lnord &&
 #if defined(YSKN_HIP_RDNA4)
@@ -3485,8 +3485,42 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
   return prefill_internal(ids.data(), N, out_chk, /*capture_prompt_ckpt=*/(rope_delta_ == 0));
 }
 
+void EngineQwen4::clef_features(const int32_t* ids, int n, const int32_t* options, int k,
+                               float* hidden, float* lexical) {
+  if (lm_head_.dtype != DT_Q8_32 && lm_head_.dtype != DT_BF16)
+    throw std::invalid_argument("Clef requires a Q8_32 or BF16 output head");
+  if (loop_.on) throw std::invalid_argument("Clef requires non-looped Qwen4");
+  if (pos_ != 0 || n <= 0 || n > max_ctx_ || k <= 0 || k > n)
+    throw std::invalid_argument("Invalid Clef sequence or engine position");
+  for (int i = 0; i < n; ++i)
+    if (ids[i] < 0 || ids[i] >= V_) throw std::invalid_argument("Invalid Clef input token");
+  for (int i = 0; i < k; ++i)
+    if (options[i] < 0 || options[i] >= V_) throw std::invalid_argument("Invalid Clef option token");
+
+  scoring_ = true;
+  try {
+    prefill_internal(ids, n, nullptr, false, hidden);
+    // Reuse the embedding decoder on the *output* matrix. Each row is broadcast
+    // to four HC lanes, so gather only lane zero from the prefill scratch.
+    const size_t row = size_t(H_) * sizeof(float);
+    for (int off = 0; off < k; off += kTmax) {
+      const int count = std::min(kTmax, k - off);
+      ck(cudaMemcpyAsync(d_ids_, options + off, count * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "clef ids");
+      launch_q4_embed_broadcast(lm_head_, d_ids_, d_H_, count, st_);
+      ck(cudaMemcpy2DAsync(lexical + size_t(off) * H_, row, d_H_, 4 * row, row, count,
+                           cudaMemcpyDeviceToHost, st_), "clef lexical");
+    }
+    ck(cudaStreamSynchronize(st_), "clef sync");
+  } catch (...) {
+    (void)cudaStreamSynchronize(st_);
+    scoring_ = false;
+    throw;
+  }
+  scoring_ = false;
+}
+
 int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk,
-                                      bool capture_prompt_ckpt) {
+                                      bool capture_prompt_ckpt, float* hidden) {
   if (N < 0 || (N > 0 && !ids)) {
     throw std::invalid_argument("EngineQwen4::prefill invalid ids");
   }
@@ -3580,9 +3614,14 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     } else
 #endif
     if (ple_is_mmap_) stage_ple_mmap_async(ids + off, T);
-    forward_tokens(T, is_last, is_last ? out_chk : nullptr);
+    forward_tokens(T, is_last && !hidden, is_last ? out_chk : nullptr);
     ck(cudaGetLastError(), "prefill forward_tokens");
-    if (dflash_) {
+    if (hidden) {
+      run_hc_pre(final_hc_down_, nullptr, final_hc_up_, d_Hn_, d_Hn_h_, d_Hn_qx_, d_Hn_xsc_,
+                 d_x_, d_x_h_, nullptr, T, false);
+      ck(cudaMemcpyAsync(hidden + size_t(off) * H_, d_x_, size_t(T) * H_ * sizeof(float),
+                         cudaMemcpyDeviceToHost, st_), "clef hidden");
+    } else if (dflash_) {
       if (pos_ + T <= dfl_keep_start) {
         // Circular DFlash2 KV ring (kWin=2048): later chunks in this prefill completely overwrite these slots!
         dflash_->set_kv_pos(pos_ + T);
@@ -3644,7 +3683,8 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   }
   int32_t next_tok = 0;
   logits_dirty_ = false;
-  ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "prefill tok_out");
+  if (!hidden)
+    ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "prefill tok_out");
   // Overlap CPU N-gram index build behind GPU completion of final prefill chunk (0 ms TTFT overhead, zero chunk jitter!)
   if (appended_off < N) {
     hybrid_.append_tokens(ids + appended_off, N - appended_off);
@@ -3653,7 +3693,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   ck(cudaStreamSynchronize(st_), "prefill sync");
   ple_stage_busy_ = false;
   check_prefill_cancel();
-  next_tok = resolve_unmasked_greedy_last_tok(next_tok);
+  if (!hidden) next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
   if (capture_prompt_ckpt && N > 0) {
     capture_prompt_boundary_checkpoint();

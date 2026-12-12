@@ -147,6 +147,13 @@ YSKN_Q4_API int32_t         yskn_q4_prefill(yskn_q4_engine* e,
                                             int32_t n_ids,
                                             int32_t* out_next_tok);
 
+/* Optional decision prefill. Call reset before and after use. Writes host float32
+   [n_ids,2048] final states and [n_options,2048] output rows (0 < n_options <= n_ids).
+   Does not produce next-token logits. */
+YSKN_Q4_API int32_t yskn_q4_clef_features(yskn_q4_engine* e, const int32_t* ids, int32_t n_ids,
+                                          const int32_t* options, int32_t n_options,
+                                          float* hidden, float* lexical);
+
 /* Advance the engine by 1 token (`tok_id`), optionally launching CUDA Graph (`use_graph != 0`).
    Writes greedy argmax next token to `*out_next_tok` (if non-NULL) and updates logits buffer. */
 YSKN_Q4_API int32_t         yskn_q4_step(yskn_q4_engine* e,

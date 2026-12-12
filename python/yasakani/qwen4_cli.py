@@ -429,6 +429,8 @@ def open_stack(args, *, warm: bool = True):
     use_suppress = cmd not in ("selfcheck", "bench")
     suppress_paths: List[Path] = c._suppress_paths(args) if use_suppress else []
     loop_passes, loop_omega, loop_think_only, loop_adapter_arg = _resolve("_qwen4_loop_options", loop_options)(args, allow_env=True)
+    if getattr(args, "clef_adapter", None) and loop_passes > 1:
+        raise YasakaniError("--clef-adapter cannot be combined with --loop")
     if loop_passes <= 1 and loop_adapter_arg is not None:
         raise YasakaniError("--loop-adapter requires --loop T (e.g. --loop 3)")
     if loop_passes > 1 and cmd == "selfcheck":
@@ -645,6 +647,8 @@ def open_stack(args, *, warm: bool = True):
     eng.loop_adapter_path = loop_adapter_path
     allow_local = getattr(args, "vision_allow_local_files", None) or (True if getattr(args, "cmd", None) == "chat" else False)
     try:
+        if getattr(args, "clef_adapter", None) and not eng.supports_clef:
+            raise YasakaniError("--clef-adapter requires a Qwen4 library with yskn_q4_clef_features")
         if steer_specs:
             n_st = eng.set_steer(steer_specs)
             names = ", ".join(Path(c.parse_steer_spec(sp_s).path).name for sp_s in steer_specs)
@@ -913,6 +917,17 @@ def cmd_serve(args) -> int:
         default_seed=default_seed,
     )
     qrun.configure_server_config(cfg)
+    if getattr(args, "clef_adapter", None):
+        try:
+            from .clef import ClefAdapter
+            from safetensors import SafetensorError
+        except ImportError as ex:
+            raise YasakaniError("--clef-adapter requires yasakani[clef] (torch and safetensors)") from ex
+        try:
+            cfg.clef_adapter = ClefAdapter(args.clef_adapter)
+        except (OSError, ValueError, RuntimeError, SafetensorError) as ex:
+            raise YasakaniError(f"cannot load --clef-adapter: {ex}") from ex
+        h.say("Clef-2: joint text scoring on /v1/systemone (shared Qwen4 backbone)")
 
     def _setup(_state, cur_cfg, base: str):
         info, eng, _fmt, runner, cur_plan = _resolve("_qwen4_open_stack", open_stack)(args, warm=not args.no_warmup)

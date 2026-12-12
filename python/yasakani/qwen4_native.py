@@ -326,6 +326,9 @@ VISION_SIGNATURES: Dict[str, Tuple[list, Any]] = {
 }
 
 OPTIONAL_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_clef_features": (
+        [P, C.POINTER(I32), I32, C.POINTER(I32), I32, C.POINTER(F32), C.POINTER(F32)], I32
+    ),
     "yskn_q4_position": ([P], I32),
     "yskn_q4_vocab_size": ([P], I32),
     "yskn_q4_info_get": ([P, C.POINTER(Qwen4Info)], I32),
@@ -1477,6 +1480,33 @@ class Qwen4Engine:
             cnt = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
             self._cached_steer_count = cnt
             return cnt
+
+    @property
+    def supports_clef(self) -> bool:
+        return "yskn_q4_clef_features" in self._f
+
+    def clef_features(self, ids: Sequence[int], option_ids: Sequence[int]) -> Tuple[np.ndarray, np.ndarray]:
+        """Run an independent decision prefill; never reuse its state for chat."""
+        tokens = np.ascontiguousarray(ids, dtype=np.int32)
+        options = np.ascontiguousarray(option_ids, dtype=np.int32)
+        if tokens.ndim != 1 or options.ndim != 1 or not 0 < options.size <= tokens.size <= self.max_ctx:
+            raise ValueError("invalid Clef token counts")
+        with self._lock:
+            self._need_open()
+            if not self.supports_clef:
+                raise Qwen4Error("engine lacks yskn_q4_clef_features")
+            hidden = np.empty((tokens.size, 2048), dtype=np.float32)
+            lexical = np.empty((options.size, 2048), dtype=np.float32)
+            self._reset_locked()
+            try:
+                rc = self._f["yskn_q4_clef_features"](
+                    self._handle, _i32_ptr(tokens), tokens.size, _i32_ptr(options), options.size,
+                    _f32_ptr(hidden), _f32_ptr(lexical),
+                )
+                self._check(int(rc), "yskn_q4_clef_features")
+            finally:
+                self._reset_locked()
+            return hidden, lexical
 
     def prefill(self, ids: Sequence[int] | np.ndarray) -> int:
         """Feed ``ids`` into the engine starting from the current position; return greedy next token."""
