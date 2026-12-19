@@ -193,6 +193,9 @@ target_compile_options(q4_vk_runtime_check PRIVATE ${YSKN_WARN_FLAGS} ${YSKN_NUM
 target_link_libraries(q4_vk_runtime_check PRIVATE yskn_q4_vk_runtime)
 
 add_test(NAME q4_vk_runtime_check COMMAND q4_vk_runtime_check)
+add_test(NAME q4_vk_runtime_check_fma COMMAND q4_vk_runtime_check)
+set_tests_properties(q4_vk_runtime_check_fma PROPERTIES
+  ENVIRONMENT "YSKN_VK_NO_DOT4X8=1" LABELS runtime TIMEOUT 120)
 add_test(NAME q4_vk_runtime_check_validation COMMAND q4_vk_runtime_check --validation)
 set_tests_properties(q4_vk_runtime_check q4_vk_runtime_check_validation PROPERTIES LABELS runtime TIMEOUT 120)
 set_tests_properties(q4_vk_runtime_check_validation PROPERTIES SKIP_RETURN_CODE 77)
