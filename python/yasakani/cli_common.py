@@ -599,6 +599,7 @@ def run_serve(
 
     Guarantees ``runner_.close()`` AND ``eng.close()`` under ``state.gen_lock`` during shutdown.
     """
+    from . import qwen4_kv_control
     from .server import ApiState, bind
 
     h = hooks or hooks_from_cli_module()
@@ -616,15 +617,25 @@ def run_serve(
     threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.2), name=thread_name, daemon=True).start()
     base = "http://%s:%d" % ("[%s]" % args.host if ":" in args.host else args.host, cfg.port)
     h.say("listening on %s  (answers /health while the model loads)" % base)
-    eng = sched = None
+    eng = sched = runner_ = None
+    kv_channel = None
     try:
-        eng, runner, sched, ready_lines = setup_fn(state, cfg, base)
-        state.runner = runner
+        if "YSKN_Q4_KV_CONTROL_FD" in os.environ:
+            kv_channel = qwen4_kv_control.inherited_socket()
+        eng, runner_, sched, ready_lines = setup_fn(state, cfg, base)
+        if kv_channel is not None and (
+            sched is not None or getattr(eng, "dynamic_kv", False) is not True
+            or not callable(getattr(eng, "kv_control", None))
+        ):
+            raise YasakaniError("KV control requires a single dynamic Qwen4 CUDA engine")
+        state.runner = runner_
         for line in ready_lines:
             h.say(line)
         h.say("stop with Ctrl+C")
         while True:
-            h.sleep(0.5)
+            h.sleep(0.1 if kv_channel is not None else 0.5)
+            if kv_channel is not None:
+                qwen4_kv_control.service_control(kv_channel, eng, state.gen_lock)
             if sched is not None and sched.error is not None:
                 h.sleep(1.0)
                 h.say("error: the engine failed (%s); the server stops" % sched.error)
@@ -633,7 +644,8 @@ def run_serve(
         h.say("stopping ...")
         return 0
     finally:
-        runner_ = state.runner
+        if kv_channel is not None:
+            kv_channel.close()
         state.runner = None
         httpd.shutdown()
         if sched is not None:
