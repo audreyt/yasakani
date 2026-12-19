@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decode.hpp"
+#include "schedule.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include <chrono>
+#include <cstdlib>
 
 namespace yskn::nano {
 using Clock = std::chrono::steady_clock;
@@ -17,12 +19,17 @@ namespace {
 struct Window {
     std::array<Token, max_rows> ids{}, draws{};
     int rows = 1;
-    bool copy = false;
+    Draft draft;
 
-    // The MTP produces at most three rows. Only spend the extra rows
-    // where the preceding draws suggest a confident continuation.
-    void neural(Engine& e, int pos, int room) {
-        const int n = std::min({room - 1, e.session.max_window() - 1, 3});
+    void prepare(Engine& e, int pos) {
+        if (draft.copy()) {
+            rows += draft.depth();
+            std::copy(draft.lookup.begin(), draft.lookup.end(), ids.begin() + 1);
+            return;
+        }
+        // Limit the chain before launch. Confidence can still reduce the
+        // rows sent to the target, but cannot refund steps already taken.
+        const int n = draft.mtp;
         if (!n) return;
         std::array<float, max_rows> probabilities{};
         int count = 0;
@@ -76,7 +83,7 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
     if (e.log) std::fprintf(e.log, "R temp=%g S=%d\n", sampler.temperature, cap);
     const auto decode_start = Clock::now();
     result.prefill_ms = elapsed(start, decode_start);
-    int misses = 0;
+    Schedule schedule(std::getenv("YSKN_NANO_ADAPTIVE"), e.session.max_window());
     while (result.generated < q.limit && !result.stopped) {
         const auto t0 = Clock::now();
         const int pos = before + result.generated;
@@ -85,21 +92,15 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
         w.ids[0] = anchor;
         if (result.generated) {
             require(e.session.round_begin(1));
-            const auto suffix = misses < 2 ? history.propose(anchor, room) : Tokens{};
-            if (!suffix.empty()) {
-                w.copy = true;
-                w.rows += static_cast<int>(suffix.size());
-                std::copy(suffix.begin(), suffix.end(), w.ids.begin() + 1);
-            } else {
-                w.neural(e, pos, room);
-                misses = 0;
-            }
+            w.draft = schedule.next(history, anchor, room);
+            w.prepare(e, pos);
         }
         // Absolute draw index, never the index of the speculative window.
         sampler.counter = result.generated;
         const auto t1 = Clock::now();
         const int keep = w.run(e, pos, sampler);
         const auto t2 = Clock::now();
+        schedule.observe(w.draft, keep - 1, elapsed(t0, t2));
         // The last target pick is the *next* frontier and is not in KV yet.
         history.append(Tokens(w.ids).first(keep));
         anchor = w.draws[keep - 1];
@@ -108,12 +109,9 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
         result.accepted += keep - 1;
         result.offered += w.rows - 1;
         ++result.windows;
-        if (w.copy) {
-            ++result.lookup;
-            misses = keep < 3 ? misses + 1 : 0;
-        }
+        if (w.draft.copy()) ++result.lookup;
         emit(Tokens(w.draws).first(keep));
-        if (e.log) std::fprintf(e.log, "W %d %d %d %.3f %.3f %.3f\n", w.rows, keep - 1, int(w.copy),
+        if (e.log) std::fprintf(e.log, "W %d %d %d %.3f %.3f %.3f\n", w.rows, keep - 1, int(w.draft.copy()),
                                 elapsed(t0, t1), elapsed(t1, t2), elapsed(t2, Clock::now()));
     }
     if (e.log) std::fflush(e.log);
