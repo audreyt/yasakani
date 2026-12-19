@@ -49,6 +49,8 @@ prints its IDs without starting the model. `--serve` is a local standard-input p
 Wait for `READY`, then send `GEN 32 temperature=0 top_p=0.95 top_k=20 seed=1 1,3,14603,1460,1032,2984,9314,1032,2130,1063,4`
 followed by a newline. Read `T` lines through `DONE` or `ERR`. Send `QUIT` to exit. Nonzero temperatures require
 a seed and `top_k` from 1 to 64. No image, tool, multi-slot or conversation-cache interface is implemented.
+See [adaptive drafting and cancellation](MISTRAL5_SCHEDULER.md) for two independent opt-ins.
+The measurements below predate both options.
 
 ## Compare
 

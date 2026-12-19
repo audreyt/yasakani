@@ -10,6 +10,7 @@ namespace yskn::nano {
 struct Request {
     std::vector<Token> prompt;
     int limit = 512;
+    uint64_t rid = 0;
     basalt::kernels::SamplerParams sampling{};
     Request() { sampling.greedy = true; sampling.temperature = 0; }
 };
@@ -19,6 +20,7 @@ struct Engine {
     int context;
     Token eos;
     FILE* log;
+    int cancel_fd = -1;
 };
 
 struct Result {

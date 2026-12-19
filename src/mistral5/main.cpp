@@ -2,6 +2,7 @@
 // YASAKANI single-stream Nano. Basalt's MIT model libraries supply the pack,
 // tokenizer, CPU expert pool and GPU math. The decode scheduler lives here.
 #include "protocol.hpp"
+#include "cancel.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/device.hpp"
@@ -23,6 +24,7 @@ struct Options {
     std::string model, prompt, log, kv = "int8";
     bool server = false, inspect = false, tokenize = false, frozen = false;
     int context = 32768, limit = 512, workers = 0;
+    int cancel_fd = -1;
 };
 
 Options parse(int argc, char** argv) {
@@ -40,6 +42,10 @@ Options parse(int argc, char** argv) {
             else if (key == "--prompt") o.prompt = value;
             else if (key == "--draft-log") o.log = value;
             else if (key == "--max-context") o.context = number<int>(value);
+            else if (key == "--cancel-fd") {
+                o.cancel_fd = number<int>(value);
+                check_cancel_fd(o.cancel_fd);
+            }
             else if (key == "--max-new") o.limit = number<int>(value);
             else if (key == "--workers") o.workers = number<int>(value);
             else if (key == "--kv") o.kv = value;
@@ -51,6 +57,7 @@ Options parse(int argc, char** argv) {
     if ((o.kv != "int8" && o.kv != "fp8") || o.context < 1024 || o.context > 1048576 ||
         o.limit < 1 || o.workers < 0 || o.workers > 256)
         throw std::invalid_argument("invalid KV format, context, token limit or worker count");
+    if (!o.server && o.cancel_fd >= 0) throw std::invalid_argument("--cancel-fd requires --serve");
     return o;
 }
 
@@ -169,6 +176,7 @@ int run(const Options& o) {
         if (!log) throw std::runtime_error("cannot create draft log: " + o.log);
     }
     Engine engine{*started.sessions.front(), o.context, text.eos, log.get()};
+    engine.cancel_fd = o.cancel_fd;
     std::fprintf(stderr, "YASAKANI Nano: %s, %s KV, %d context, %d verify rows\n",
                  id.quant.c_str(), o.kv.c_str(), engine.context, engine.session.max_verify_window());
     if (o.server) {
@@ -188,6 +196,7 @@ int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::puts("yskn_nano --model PACK (--prompt TEXT [--tokenize] [--max-new N] | --serve)\n"
                   "          [--max-context N] [--kv int8|fp8] [--gpu 0] [--workers N] [--draft-log FILE]\n"
+                  "          [--cancel-fd FD]     Unix datagram pair for per-request cancellation\n"
                   "          [--diag-tier-frozen]  fix expert placement for numerical parity checks");
         return 0;
     }

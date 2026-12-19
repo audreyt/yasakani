@@ -46,14 +46,29 @@ The target still draws every output. `verified` stops at the first correction
 or EOS, and the sampler counter advances only by the number emitted. `--draft-log`
 still reports **verified rows**, not MTP steps requested before filtering.
 
+## Stop a long read
+
+Cancellation is independent of adaptive drafting. Launch `--serve` with
+one end of a connected Unix datagram socket pair (`--cancel-fd FD`).
+Give each `GEN` a distinct nonzero `rid=NUMBER` before the token IDs.
+Send just that ID in decimal ASCII on the other end to cancel it.
+The reader checks between Basalt prefill chunks and verification windows,
+not inside an active GPU operation. Drain through `ERR cancelled` (or `DONE`
+if the reply already completed) before sending another command. Packets
+for old IDs cannot cancel the next generation.
+
 ## Checking the policy
 
 ```sh
 c++ -std=c++20 -O2 src/mistral5/tests/test_window.cpp -o /tmp/test-nano-window
 /tmp/test-nano-window
+c++ -std=c++20 -O2 -I"$CORE/include" src/mistral5/tests/test_runtime.cpp src/mistral5/decode.cpp -o /tmp/test-nano-runtime
+/tmp/test-nano-runtime
 ```
 
-The host tests supply synthetic times, not wall-clock thresholds. They exercise
+Use the Basalt source path `CORE` from the build instructions for the runtime
+test. It runs the real request loop against a host session and a socket pair.
+The window tests supply synthetic times, not wall-clock thresholds. They exercise
 legacy selection, depth caps, equally accepted but differently priced windows,
 rejection, recovery, isolation and long periodic records. They do not measure
 GPU throughput. The linear cost estimate can miss changes in routing or context

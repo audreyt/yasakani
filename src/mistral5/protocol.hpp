@@ -51,6 +51,9 @@ inline Request parse_request(const std::string& line, int vocab) {
         else if (key == "top_k") s.top_k = number<int>(val);
         else if (key == "top_p") s.top_p = number<float>(val);
         else if (key == "seed") { s.seed = number<uint64_t>(val); seeded = true; }
+        else if (key == "rid") {
+            if (q.rid || !(q.rid = number<uint64_t>(val))) throw std::invalid_argument("invalid request id");
+        }
         else throw std::invalid_argument("unsupported sampling key: " + key);
     }
     if (q.prompt.empty() || q.limit <= 0) throw std::invalid_argument("empty prompt or nonpositive limit");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decode.hpp"
 #include "schedule.hpp"
+#include "cancel.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -64,6 +65,17 @@ struct Window {
 Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& emit) {
     if (q.prompt.empty() || q.limit < 1 || q.prompt.size() + q.limit > static_cast<size_t>(e.context))
         throw std::invalid_argument("prompt and completion must fit context");
+    bool stopped = false;
+    auto stop = [&] { return stopped || (stopped = cancelled(e.cancel_fd, q.rid)); };
+    auto check_stop = [&] {
+        if (stop()) {
+            // Basalt can report success with an incomplete read when stop
+            // fired. Never capture or continue that partial state.
+            e.session.kv_trim(0);
+            throw std::invalid_argument("cancelled");
+        }
+    };
+    check_stop();
     const int cap = std::min(max_rows, e.session.max_verify_window());
     const auto start = Clock::now();
     const int before = static_cast<int>(q.prompt.size()) - 1;
@@ -72,8 +84,11 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
         p.tokens = q.prompt.data();
         p.n_tokens = before;
         p.rows_after = 0;
-        require(e.session.prefill_chunk(p));
+        if (q.rid && e.cancel_fd >= 0) p.stop = stop;
+        const auto read = e.session.prefill_chunk(p);
         e.session.end_prompt();
+        require(read);
+        check_stop();
     }
     Result result;
     History history(Tokens(q.prompt).first(before));
@@ -85,6 +100,7 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
     result.prefill_ms = elapsed(start, decode_start);
     Schedule schedule(std::getenv("YSKN_NANO_ADAPTIVE"), e.session.max_window());
     while (result.generated < q.limit && !result.stopped) {
+        check_stop();
         const auto t0 = Clock::now();
         const int pos = before + result.generated;
         const int room = std::min(cap, q.limit - result.generated);
@@ -99,6 +115,7 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
         sampler.counter = result.generated;
         const auto t1 = Clock::now();
         const int keep = w.run(e, pos, sampler);
+        check_stop();
         const auto t2 = Clock::now();
         schedule.observe(w.draft, keep - 1, elapsed(t0, t2));
         // The last target pick is the *next* frontier and is not in KV yet.
