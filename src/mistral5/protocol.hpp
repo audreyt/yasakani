@@ -84,6 +84,7 @@ inline bool control(Engine& engine, const std::string& line) {
         } else {
             if (engine.sleeping || n > engine.context) throw std::invalid_argument("cannot reserve");
             require(engine.session.kv_back(n));
+            engine.high_water = std::max(engine.high_water, n);
         }
     } else if (in >> extra) {
         throw std::invalid_argument("unexpected control argument");
@@ -94,6 +95,7 @@ inline bool control(Engine& engine, const std::string& line) {
     } else if (op == "SLEEP") {
         if (!engine.sleeping) {
             engine.session.kv_trim(0);
+            engine.high_water = 0;
             engine.low_memory(true);
         }
     } else if (op == "WAKE") {

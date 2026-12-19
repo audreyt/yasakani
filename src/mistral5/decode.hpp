@@ -25,6 +25,7 @@ struct Engine {
     int idle_context = -1;
     bool sleeping = false;
     Prefix* prefix = nullptr;
+    int high_water = 0;
 
     void trim(int positions);
     void low_memory(bool low);

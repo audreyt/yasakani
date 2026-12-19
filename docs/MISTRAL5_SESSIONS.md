@@ -22,6 +22,12 @@ VMM support and allocation granularity. Returning pages to the tier can
 improve expert residency without decreasing the driver memory counter.
 `TRIM` cannot release weights, fixed scratch, or another process's memory.
 
+On a limit reduction, one large driver allocation cannot necessarily be
+partially unmapped. The worker drops it at the idle boundary and warms at
+most the smaller of the limit and prior usage. A refused rewarm leaves
+pages lazy; it does not invalidate the host checkpoint. A fixed allocation
+on hardware without CUDA VMM cannot be reclaimed this way.
+
 Build `test_nano_runtime` and run it without a GPU. Its `--serve` mode
 exercises the same protocol against a deterministic host ModelSession;
 it is not a benchmark or a substitute for measuring the real card.

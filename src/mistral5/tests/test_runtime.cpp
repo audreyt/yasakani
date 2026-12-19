@@ -56,7 +56,9 @@ struct Session : basalt::model::ModelSession {
         if (end > 131072) slots = 8;
         return {};
     }
-    void kv_trim(int64_t end) override { backed = std::min(backed, end); }
+    // A single grow mapped one indivisible extent. A partial logical trim
+    // cannot return its tail, as on Basalt v0.9.0 with an empty reservoir.
+    void kv_trim(int64_t end) override { if (end == 0) backed = 0; }
     Call set_low_memory(bool low, int64_t& count) override {
         count = slots = low ? 0 : (backed > 131072 ? 8 : 16);
         return {};
@@ -97,6 +99,9 @@ int main(int argc, char** argv) try {
         yskn::nano::serve(e, 262144);
         return 0;
     }
+    control(e, "LIMIT 131072");
+    check(!s.backed, "shrink from cold allocated pages");
+    control(e, "LIMIT 1048576");
     control(e, "RESERVE 1048576");
     check(s.slots == 8 && s.backed == 1048576, "growth did not borrow expert space");
     control(e, "LIMIT 131072");
@@ -110,6 +115,12 @@ int main(int argc, char** argv) try {
     s.ceiling = 256;
     refused([&] { control(e, "RESERVE 257"); });
     check(!s.backed, "refusal left partial reservation");
+    control(e, "RESERVE 200");
+    s.ceiling = 50;
+    control(e, "LIMIT 100");
+    check(!s.backed && e.context == 100, "denied rewarm should leave pages lazy");
+    s.ceiling = 256;
+    control(e, "LIMIT 1048576");
     control(e, "SLEEP");
     const auto q = yskn::nano::parse_request("GEN 3 4,5,6", 100);
     auto run = [&] { return generate(e, q, [](yskn::nano::Tokens) {}); };

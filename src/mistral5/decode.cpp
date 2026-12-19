@@ -24,12 +24,24 @@ void Engine::low_memory(bool low) {
 // Only called at a command boundary. The single-stream protocol has no
 // in-flight generation here. Let the tier reclaim what the KV released.
 void Engine::trim(int positions) {
-    session.kv_trim(positions);
+    // A single large VMM extent cannot be split by kv_trim(n). No live
+    // device prefix crosses a request boundary; checkpoints live in RAM.
+    // Drop the extent and rewarm at most what was already in use.
+    const int warm = std::min(high_water, positions);
+    session.kv_trim(0);
+    high_water = 0;
+    if (warm > 0 && !sleeping) {
+        const auto back = session.kv_back(warm);
+        if (back.ok()) high_water = warm;
+        else if (back.status != basalt::model::Status::Refused) require(back);
+        // Under pressure keep the smaller ceiling but leave pages lazy.
+    }
     if (!sleeping) low_memory(false);
 }
 
 void Engine::finish_request(int used) {
-    if (idle_context >= 0 && used > idle_context) trim(idle_context);
+    high_water = std::max(high_water, used);
+    if (idle_context >= 0 && high_water > idle_context) trim(idle_context);
 }
 
 namespace {
