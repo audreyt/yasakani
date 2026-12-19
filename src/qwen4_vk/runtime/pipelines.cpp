@@ -126,6 +126,13 @@ Pipeline::Pipeline(Context& ctx, const std::string& name, const uint32_t* spirv,
     rssi.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
     rssi.requiredSubgroupSize = 32u;
 
+    const uint32_t q4_use_dot4x8 = ctx.use_dot4x8() ? 1u : 0u;
+    const VkSpecializationMapEntry spec_entry{0u, 0u, sizeof(uint32_t)};
+    VkSpecializationInfo spec_info{};
+    spec_info.mapEntryCount = 1u;
+    spec_info.pMapEntries = &spec_entry;
+    spec_info.dataSize = sizeof(uint32_t);
+    spec_info.pData = &q4_use_dot4x8;
     VkComputePipelineCreateInfo cpi{};
     cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -138,6 +145,7 @@ Pipeline::Pipeline(Context& ctx, const std::string& name, const uint32_t* spirv,
         cpi.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
       }
     }
+    if (!ctx.use_dot4x8()) cpi.stage.pSpecializationInfo = &spec_info;
     cpi.layout = layout_;
     YV_VK(vkCreateComputePipelines(ctx.device(), VK_NULL_HANDLE, 1, &cpi, nullptr, &pipeline_));
   } catch (...) {

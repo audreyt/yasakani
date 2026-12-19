@@ -181,8 +181,8 @@ void main() {
         for (uint j = 0u; j < 7u; ++j) {
           int xlo = int(qx_u32[j * 512u + xm + 0u]);
           int xhi = int(qx_u32[j * 512u + xm + 1u]);
-          d0[j] += dotPacked4x8EXT(A0, xlo) + dotPacked4x8EXT(A2, xhi);
-          d1[j] += dotPacked4x8EXT(A1, xlo) + dotPacked4x8EXT(A3, xhi);
+          d0[j] += q4_dot4x8_s8(A0, xlo) + q4_dot4x8_s8(A2, xhi);
+          d1[j] += q4_dot4x8_s8(A1, xlo) + q4_dot4x8_s8(A3, xhi);
         }
       }
 

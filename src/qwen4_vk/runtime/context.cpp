@@ -438,6 +438,7 @@ void Context::init(const ContextOptions& opt) {
   dci.ppEnabledExtensionNames = dev_ext.data();
   YV_VK(vkCreateDevice(phys_, &dci, nullptr, &device_));
   vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+  use_dot4x8_ = !env_flag("YSKN_VK_NO_DOT4X8", false);
 }
 
 Context::~Context() {
@@ -549,6 +550,7 @@ std::string Context::describe() const {
   o << "feature.synchronization2 = " << c.synchronization2 << " subgroupSizeControl = " << c.subgroup_size_control << "\n";
   o << "feature.dot4x8_packed_signed_accelerated = " << c.dot4x8_packed_signed_accelerated << "\n";
   o << "feature.dot4x8_packed_mixed_accelerated = " << c.dot4x8_packed_mixed_accelerated << "\n";
+  o << "runtime.use_dot4x8 = " << use_dot4x8_ << "\n";
   o << "feature.cooperativeMatrix16 = " << c.cooperative_matrix_16 << "\n";
   o << "feature.cooperativeMatrixInt8K = " << c.cooperative_matrix_i8_k << "\n";
   o << "feature.shaderFloat16 = " << c.shader_float16 << " shaderInt8 = " << c.shader_int8

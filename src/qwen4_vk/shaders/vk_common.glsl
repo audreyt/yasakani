@@ -265,24 +265,45 @@ float q4_subgroup_sum(float v) { return subgroupAdd(v); }
 float q4_subgroup_max(float v) { return subgroupMax(v); }
 uint q4_subgroup_umax(uint v) { return subgroupMax(v); }
 
+layout(constant_id = 0) const uint Q4_USE_DOT4X8 = 1u;
+
+int q4_dot4x8_s8(int a, int b) {
+  if (Q4_USE_DOT4X8 != 0u) {
+    return dotPacked4x8EXT(a, b);
+  }
+  // Four signed-byte products sum to at most 65536 in magnitude. All partial
+  // sums are exact in FP32; return to integer accumulation after each dot.
+  vec4 va = vec4(
+      float(bitfieldExtract(a, 0, 8)),
+      float(bitfieldExtract(a, 8, 8)),
+      float(bitfieldExtract(a, 16, 8)),
+      float(bitfieldExtract(a, 24, 8)));
+  vec4 vb = vec4(
+      float(bitfieldExtract(b, 0, 8)),
+      float(bitfieldExtract(b, 8, 8)),
+      float(bitfieldExtract(b, 16, 8)),
+      float(bitfieldExtract(b, 24, 8)));
+  return int(fma(va.x, vb.x, fma(va.y, vb.y, fma(va.z, vb.z, va.w * vb.w))));
+}
+
 int q4_dp4a(int a, int b, int acc) {
-  return acc + dotPacked4x8EXT(a, b);
+  return acc + q4_dot4x8_s8(a, b);
 }
 
 int q4_dp4a_u(uint a, uint b, int acc) {
-  return acc + dotPacked4x8EXT(int(a), int(b));
+  return acc + q4_dot4x8_s8(int(a), int(b));
 }
 
 int q4_dp4a_32(uvec4 w0, uvec4 w1, uvec4 x0, uvec4 x1) {
   int d = 0;
-  d += dotPacked4x8EXT(int(w0.x), int(x0.x));
-  d += dotPacked4x8EXT(int(w0.y), int(x0.y));
-  d += dotPacked4x8EXT(int(w0.z), int(x0.z));
-  d += dotPacked4x8EXT(int(w0.w), int(x0.w));
-  d += dotPacked4x8EXT(int(w1.x), int(x1.x));
-  d += dotPacked4x8EXT(int(w1.y), int(x1.y));
-  d += dotPacked4x8EXT(int(w1.z), int(x1.z));
-  d += dotPacked4x8EXT(int(w1.w), int(x1.w));
+  d += q4_dot4x8_s8(int(w0.x), int(x0.x));
+  d += q4_dot4x8_s8(int(w0.y), int(x0.y));
+  d += q4_dot4x8_s8(int(w0.z), int(x0.z));
+  d += q4_dot4x8_s8(int(w0.w), int(x0.w));
+  d += q4_dot4x8_s8(int(w1.x), int(x1.x));
+  d += q4_dot4x8_s8(int(w1.y), int(x1.y));
+  d += q4_dot4x8_s8(int(w1.z), int(x1.z));
+  d += q4_dot4x8_s8(int(w1.w), int(x1.w));
   return d;
 }
 

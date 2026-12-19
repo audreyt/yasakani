@@ -65,25 +65,25 @@ uint lut_pair(uint st) {
                                                                                                           \
     uint bx0 = qx[xb0 + 2u * (M_IDX) + 0u];                                                               \
     uint by0 = qx[xb0 + 2u * (M_IDX) + 1u];                                                               \
-    d0_0 += dotPacked4x8EXT(int(a0_lo), int(bx0)) + dotPacked4x8EXT(int(a0_hi), int(by0));                \
-    d1_0 += dotPacked4x8EXT(int(a1_lo), int(bx0)) + dotPacked4x8EXT(int(a1_hi), int(by0));                \
+    d0_0 += q4_dot4x8_s8(int(a0_lo), int(bx0)) + q4_dot4x8_s8(int(a0_hi), int(by0));                \
+    d1_0 += q4_dot4x8_s8(int(a1_lo), int(bx0)) + q4_dot4x8_s8(int(a1_hi), int(by0));                \
     if (ng > 1u) {                                                                                        \
       uint bx1 = qx[xb1 + 2u * (M_IDX) + 0u];                                                             \
       uint by1 = qx[xb1 + 2u * (M_IDX) + 1u];                                                             \
-      d0_1 += dotPacked4x8EXT(int(a0_lo), int(bx1)) + dotPacked4x8EXT(int(a0_hi), int(by1));              \
-      d1_1 += dotPacked4x8EXT(int(a1_lo), int(bx1)) + dotPacked4x8EXT(int(a1_hi), int(by1));              \
+      d0_1 += q4_dot4x8_s8(int(a0_lo), int(bx1)) + q4_dot4x8_s8(int(a0_hi), int(by1));              \
+      d1_1 += q4_dot4x8_s8(int(a1_lo), int(bx1)) + q4_dot4x8_s8(int(a1_hi), int(by1));              \
     }                                                                                                     \
     if (ng > 2u) {                                                                                        \
       uint bx2 = qx[xb2 + 2u * (M_IDX) + 0u];                                                             \
       uint by2 = qx[xb2 + 2u * (M_IDX) + 1u];                                                             \
-      d0_2 += dotPacked4x8EXT(int(a0_lo), int(bx2)) + dotPacked4x8EXT(int(a0_hi), int(by2));              \
-      d1_2 += dotPacked4x8EXT(int(a1_lo), int(bx2)) + dotPacked4x8EXT(int(a1_hi), int(by2));              \
+      d0_2 += q4_dot4x8_s8(int(a0_lo), int(bx2)) + q4_dot4x8_s8(int(a0_hi), int(by2));              \
+      d1_2 += q4_dot4x8_s8(int(a1_lo), int(bx2)) + q4_dot4x8_s8(int(a1_hi), int(by2));              \
     }                                                                                                     \
     if (ng > 3u) {                                                                                        \
       uint bx3 = qx[xb3 + 2u * (M_IDX) + 0u];                                                             \
       uint by3 = qx[xb3 + 2u * (M_IDX) + 1u];                                                             \
-      d0_3 += dotPacked4x8EXT(int(a0_lo), int(bx3)) + dotPacked4x8EXT(int(a0_hi), int(by3));              \
-      d1_3 += dotPacked4x8EXT(int(a1_lo), int(bx3)) + dotPacked4x8EXT(int(a1_hi), int(by3));              \
+      d0_3 += q4_dot4x8_s8(int(a0_lo), int(bx3)) + q4_dot4x8_s8(int(a0_hi), int(by3));              \
+      d1_3 += q4_dot4x8_s8(int(a1_lo), int(bx3)) + q4_dot4x8_s8(int(a1_hi), int(by3));              \
     }                                                                                                     \
   } while (false)
 

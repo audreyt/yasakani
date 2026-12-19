@@ -94,6 +94,7 @@ class Context {
   VkQueue queue() const { return queue_; }
   uint32_t queue_family() const { return queue_family_; }
   const DeviceCaps& caps() const { return caps_; }
+  bool use_dot4x8() const { return use_dot4x8_; }
 
   // Choose a memory type for `kind` among `type_bits`; UINT32_MAX when none qualifies.
   uint32_t memory_type_for(uint32_t type_bits, MemKind kind) const;
@@ -127,6 +128,7 @@ class Context {
   VkQueue queue_ = VK_NULL_HANDLE;
   uint32_t queue_family_ = 0;
   DeviceCaps caps_;
+  bool use_dot4x8_ = false;
   std::unique_ptr<ValidationState> validation_;
   std::atomic<uint64_t> alloc_bytes_{0};
 };
