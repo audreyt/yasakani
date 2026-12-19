@@ -41,6 +41,43 @@ struct Session : basalt::model::ModelSession {
     }
 };
 
+// Deterministic target: no sampled token depends on the proposed window.
+// A deliberately wrong drafter must increase work, never change the answer.
+struct RejectDrafts : Session {
+    int launches = 0;
+    int max_window() const override { return 4; }
+    Call draft_begin(int32_t, int64_t, int) override { ++launches; return {}; }
+    Call draft_end(int32_t* ids, float* conf, int cap, int& n, const DraftNeed&) override {
+        n = cap;
+        std::fill_n(ids, n, 8);
+        std::fill_n(conf, n, 1.0f);
+        return {};
+    }
+    Call decode_window(const basalt::model::DecodeRequest& r) override {
+        check(r.sampling && static_cast<int64_t>(r.sampling->counter) == r.pos, "counter advanced by proposals");
+        for (int j = 0; j < r.n_tokens; ++j) r.row_tokens[j] = 1000 + r.pos + j;
+        return {};
+    }
+};
+
+void scheduler_parity() {
+    auto run = [](const char* mode) {
+        check(setenv("YSKN_NANO_ADAPTIVE", mode, 1) == 0, "set schedule");
+        RejectDrafts session;
+        Engine engine{session, 512, 2, nullptr};
+        const auto q = parse_request("GEN 96 temperature=1 top_k=10 seed=123 7", 2048);
+        int seen = 0;
+        const auto result = generate(engine, q, [&](Tokens ids) {
+            for (const auto id : ids) check(id == 1000 + seen++, "draft escaped verification");
+        });
+        check(seen == 96 && result.accepted == 0, "rejected draft affected length");
+        return session.launches;
+    };
+    const int original = run("0"), adaptive = run("1");
+    check(adaptive > 0 && adaptive < original, "adaptive mode did not back off");
+    std::printf("PASS: same 96 target tokens; rejected draft launches %d -> %d\n", original, adaptive);
+}
+
 template<class F>
 void interrupted(F fn) {
     try { fn(); } catch (const std::invalid_argument& ex) {
@@ -81,6 +118,7 @@ void cancellation() {
 
 int main() try {
     cancellation();
+    scheduler_parity();
     return 0;
 } catch (const std::exception& ex) {
     std::fprintf(stderr, "Nano runtime test: %s\n", ex.what());
