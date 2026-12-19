@@ -398,6 +398,12 @@ they only read the cache and never fill it, so it holds what the last generation
 the slots directly and wins over the option. On closing, the engine prints how many expert reads the cache served
 (`expert cache stats: hits=... misses=...`).
 
+**Opt-in admission filter.** With a rebuilt Qwen4 engine and the expert cache enabled, set
+`YSKN_Q4_EXPERT_CACHE_WINDOW=8` to try the [adaptive policy](../docs/QWEN4_EXPERT_CACHE.md). Empty slots
+still fill immediately. When full, the cache normally waits for a second miss within that many single-token visits
+to the same layer. A first miss can read the original mapped codes without evicting a cached expert. The default
+(unset or `0`) is the original admit-every-miss LRU. This setting does not turn on host offload or the cache.
+
 Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), 128K context, `--loop 2`, `--draft off`,
 `--host-expert-layers auto`, one run each. The same 4 new conversations per row (5K to 11K prompt tokens, up to 256 generated,
 no thinking, temperature 0), times as the engine reports them, differences paired per conversation against `off`:
