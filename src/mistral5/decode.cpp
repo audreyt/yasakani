@@ -10,7 +10,25 @@ static double elapsed(Clock::time_point start, Clock::time_point end) {
 }
 
 void require(const basalt::model::Result& r) {
+    if (r.status == basalt::model::Status::Refused) throw std::invalid_argument(r.message);
     if (!r.ok()) throw std::runtime_error(r.message);
+}
+
+void Engine::low_memory(bool low) {
+    int64_t slots = -1;
+    require(session.set_low_memory(low, slots));
+    sleeping = low;
+}
+
+// Only called at a command boundary. The single-stream protocol has no
+// in-flight generation here. Let the tier reclaim what the KV released.
+void Engine::trim(int positions) {
+    session.kv_trim(positions);
+    if (!sleeping) low_memory(false);
+}
+
+void Engine::finish_request(int used) {
+    if (idle_context >= 0 && used > idle_context) trim(idle_context);
 }
 
 namespace {
@@ -55,6 +73,7 @@ struct Window {
 }  // namespace
 
 Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& emit) {
+    if (e.sleeping) throw std::invalid_argument("experts lent; send WAKE before GEN");
     if (q.prompt.empty() || q.limit < 1 || q.prompt.size() + q.limit > static_cast<size_t>(e.context))
         throw std::invalid_argument("prompt and completion must fit context");
     const int cap = std::min(max_rows, e.session.max_verify_window());

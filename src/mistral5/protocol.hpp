@@ -61,17 +61,58 @@ inline Request parse_request(const std::string& line, int vocab) {
     return q;
 }
 
+// Control commands share the decoder's serial stdin. No second thread
+// can unmap cells under an active verification window.
+inline bool control(Engine& engine, const std::string& line) {
+    std::istringstream in(line);
+    std::string op, arg, extra;
+    if (!(in >> op) || op == "GEN") return false;
+    if (op == "LIMIT" || op == "RESERVE") {
+        if (!(in >> arg) || in >> extra) throw std::invalid_argument("expected one token count");
+        const int n = number<int>(arg);
+        if (n < 1 || n > engine.capacity) throw std::invalid_argument("outside startup capacity");
+        if (op == "LIMIT") {
+            if (n < engine.context) engine.trim(n);
+            engine.context = n;
+        } else {
+            if (engine.sleeping || n > engine.context) throw std::invalid_argument("cannot reserve");
+            require(engine.session.kv_back(n));
+        }
+    } else if (in >> extra) {
+        throw std::invalid_argument("unexpected control argument");
+    } else if (op == "TRIM") {
+        engine.trim(0);
+    } else if (op == "SLEEP") {
+        if (!engine.sleeping) {
+            engine.session.kv_trim(0);
+            engine.low_memory(true);
+        }
+    } else if (op == "WAKE") {
+        if (engine.sleeping) engine.low_memory(false);
+    } else if (op != "STATUS") {
+        throw std::invalid_argument("unknown command");
+    }
+    const auto cards = engine.session.experts_by_card();
+    const auto slots = cards.empty() ? -1LL : static_cast<long long>(cards.front().slots);
+    std::printf("STATUS capacity=%d limit=%d sleeping=%d experts=%lld %s\n",
+                engine.capacity, engine.context, int(engine.sleeping), slots,
+                engine.session.kv_pool_line().c_str());
+    return true;
+}
+
 inline void serve(Engine& engine, int vocab) {
     std::printf("INFO engine=yskn_nano context=%d logit_bias=%d spec=%d %s\nREADY %d stop\n",
                 engine.context, vocab, engine.session.max_window(), engine.session.info_words().c_str(), engine.context);
     std::fflush(stdout);
     for (std::string line; std::getline(std::cin, line) && line != "QUIT"; std::fflush(stdout)) {
         try {
+            if (control(engine, line)) continue;
             const auto q = parse_request(line, vocab);
             const auto r = generate(engine, q, [](Tokens rows) {
                 for (Token t : rows) std::printf("T %d\n", t);
                 std::fflush(stdout);
             });
+            engine.finish_request(static_cast<int>(q.prompt.size()) + r.generated - 1);
             std::printf("DONE %d %zu %.3f %.3f %s %d %d 0 %lld %lld 0 %lld 0 %zu %lld %d %.3f\n",
                         r.generated, q.prompt.size(), r.prefill_ms, r.decode_ms, r.stopped ? "stop" : "length",
                         r.accepted, r.offered, (long long)r.counts.hits, (long long)r.counts.lookups,

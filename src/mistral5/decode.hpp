@@ -19,6 +19,13 @@ struct Engine {
     int context;
     Token eos;
     FILE* log;
+    const int capacity = context;
+    int idle_context = -1;
+    bool sleeping = false;
+
+    void trim(int positions);
+    void low_memory(bool low);
+    void finish_request(int used);
 };
 
 struct Result {
