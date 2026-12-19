@@ -6088,6 +6088,7 @@ void launch_q4_moe_lnord_fused9(
 // ============================================================================================================
 // Experimental: VRAM expert cache for host-resident layers (see Q4XCache in q4_moe_lnord.cuh).
 // ============================================================================================================
+template<bool Filter>
 __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, const uint32_t* __restrict__ eid) {
   // One block. Router ids are distinct within a token (top-8 of 256 distinct indices); duplicates are still handled: a
   // repeated key reuses the slot resolved for its first occurrence, so a key is published and filled at most once.
@@ -6096,12 +6097,23 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
   __shared__ int s_first[8];
   __shared__ unsigned long long s_now;
   __shared__ int s_nmiss;
+  __shared__ int s_empty, s_reuse[8], s_immediate[8];
+  __shared__ bool s_eager;
+  __shared__ unsigned long long s_visit;
   __shared__ unsigned long long s_rs[256];
   __shared__ int s_rj[256];
   const int tid = static_cast<int>(threadIdx.x);
   if (tid == 0) {
     s_now = ++c.clock[0];
     s_nmiss = 0;
+    if constexpr (Filter) {
+      s_visit = ++c.history[l].visits;
+      const auto reused_at = c.history[l].reused_at;
+      s_eager = reused_at && s_visit - reused_at <= static_cast<unsigned>(c.window);
+      // No slots are invalidated outside replacement. First fills always take empty slots.
+      const auto fills = c.stats[1] - c.stats[3];
+      s_empty = fills < static_cast<unsigned>(c.S) ? c.S - static_cast<int>(fills) : 0;
+    }
   }
   __syncthreads();
   if (tid < 8) {
@@ -6116,6 +6128,14 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
     s_first[tid] = first;
     const int sl = c.map[s_key[tid]];
     if (sl >= 0 && first == tid) c.stamp[sl] = s_now;
+    if constexpr (Filter) {
+      if (first == tid) {
+        auto& last = c.history[l].missed[s_key[tid] & 255];
+        s_immediate[tid] = last != 0 && s_visit - last == 1;
+        s_reuse[tid] = last != 0 && s_visit - last <= static_cast<unsigned>(c.window);
+        if (sl < 0) last = s_visit;
+      }
+    }
     s_slot[tid] = sl;
   }
   __syncthreads();
@@ -6123,6 +6143,10 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
     // Uniform (shared). s_slot[i] is only written for i itself, after the reduction barriers, so every thread reads it here
     // before any write. A duplicate key keeps -1 in the loop and takes its first occurrence's slot after the loop.
     if (s_slot[i] >= 0 || s_first[i] != i) continue;
+    if constexpr (Filter) {
+      // A one-off miss still has a valid mapped pointer. Don't disturb the working set.
+      if (!s_eager && s_nmiss >= s_empty && !s_reuse[i]) continue;
+    }
     // Victim = least recently used slot, ties by index; slots touched by this call (stamp == now) are never candidates.
     unsigned long long bs = ~0ull;
     int bj = 0x7fffffff;
@@ -6147,6 +6171,8 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
       if (old >= 0) {
         c.map[old] = -1;
         const int ol = old >> 8, oe = old & 255;
+        // A miss before the previous residency is not evidence of reuse after eviction.
+        if constexpr (Filter) c.history[ol].missed[oe] = 0;
         c.eptr13[old] = c.base13[ol] + static_cast<size_t>(oe) * c.n13[ol];
         c.eptr2[old] = c.base2[ol] + static_cast<size_t>(oe) * c.n2[ol];
       }
@@ -6161,16 +6187,37 @@ __global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, co
     }
     __syncthreads();
   }
-  if (tid < 8 && s_first[tid] == tid) {  // one publication per distinct key
+  if (tid < 8 && s_first[tid] == tid && s_slot[tid] >= 0) {
     c.eptr13[s_key[tid]] = c.pool13 + static_cast<size_t>(s_slot[tid]) * c.slot13;
     c.eptr2[s_key[tid]] = c.pool2 + static_cast<size_t>(s_slot[tid]) * c.slot2;
   }
   if (tid == 0) {
-    int uniq = 0;
-    for (int k = 0; k < 8; ++k) uniq += (s_first[k] == k);
+    int uniq = 0, bypass = 0, repeated = 0;
+    for (int k = 0; k < 8; ++k) {
+      if (s_first[k] != k) continue;
+      ++uniq;
+      if constexpr (Filter) {
+        bypass += (s_slot[k] < 0);
+        repeated += s_immediate[k];
+      }
+    }
     c.miss[0] = s_nmiss;
-    c.stats[0] += static_cast<unsigned long long>(uniq - s_nmiss);
-    c.stats[1] += static_cast<unsigned long long>(s_nmiss);
+    c.stats[0] += static_cast<unsigned long long>(uniq - s_nmiss - bypass);
+    c.stats[1] += static_cast<unsigned long long>(s_nmiss + bypass);
+    if constexpr (Filter) {
+      c.stats[3] += static_cast<unsigned long long>(bypass);
+      // Learn only from a full cold batch. If most of it recurs immediately,
+      // admit eagerly for one window. An isolated scan cancels the lease.
+      auto& h = c.history[l];
+      if (h.cold_batch) {
+        h.reused_at = repeated > 4 ? s_visit : 0;
+        // Do not train on this observation too: it can be the working set
+        // refilling after the preceding scan instead of a new burst.
+        h.cold_batch = false;
+      } else {
+        h.cold_batch = s_empty == 0 && s_nmiss + bypass == 8 && repeated <= 4;
+      }
+    }
   }
 }
 
@@ -6225,7 +6272,10 @@ __global__ void __launch_bounds__(256) k_q4_xcache_fill(Q4XCache c, int l) {
 // starts loading codes from the slot before its own dependency wait; it is launched after w13 and the kernel between them,
 // so it relies on this too. Do not add an early trigger to the fill.
 void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s) {
-  k_q4_xcache_resolve<<<1, 256, 0, s>>>(c, l, d_eid);
+  if (c.history)
+    k_q4_xcache_resolve<true><<<1, 256, 0, s>>>(c, l, d_eid);
+  else
+    k_q4_xcache_resolve<false><<<1, 256, 0, s>>>(c, l, d_eid);
   if (c.check) k_q4_xcache_check<<<1, 256, 0, s>>>(c);
   k_q4_xcache_fill<<<112, 256, 0, s>>>(c, l);
 }

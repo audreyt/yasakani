@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1556,6 +1557,10 @@ struct Q4LayerWeights {
   float* idx_tail_k = nullptr;
   int32_t *idx_tail_pos0 = nullptr, *idx_tail_len = nullptr;
 };
+
+// The caller owns every device allocation, including those made before an error.
+Q4XCache make_q4_expert_cache(std::vector<Q4LayerWeights>& layers, int host_layers,
+                            const std::function<void*(size_t)>& alloc_gpu);
 
 // Lightweight per-pass state-only view for looped Extra Passes (0 B weight duplication;
 // base layer weights are 100% shared from `layers_[layer_id]`).

@@ -187,9 +187,18 @@ struct Q4MoeLnordWeights {
   const int8_t* sg_out_w2  = nullptr; // [H=2048] OPTIONAL (nullptr -> no W2 output rotation; shared!)
 };
 
+// Optional admission history. Count visits to this layer, not global router calls:
+// loop passes may visit some layers more often than others.
+struct Q4XHistory {
+  unsigned long long visits;
+  unsigned long long missed[256];  // last miss, zero means never
+  unsigned long long reused_at;     // last immediately reused cold batch
+  bool cold_batch;
+};
+
 // Experimental: VRAM cache of routed experts for the layers whose codes live in pinned mapped host RAM.
 // Global LRU over S slots (one expert = its w13 + w2 codes). Decode (T==1) only: after the router, a 1-block kernel
-// resolves the 8 experts (hit -> slot; miss -> evict the least recently used slot not used by this call) and points the
+// resolves the 8 experts (hit -> slot; admitted miss -> LRU; bypass -> mapped host codes) and points the
 // per-expert pointer tables at the slots; a second kernel copies the missing experts from host RAM. Codes in host RAM stay
 // complete, so prompt/verify paths (base pointer) are unchanged. Keys are l*256+e with l = layer - L0.
 struct Q4XCache {
@@ -202,7 +211,9 @@ struct Q4XCache {
                                         // must never wrap (a wrapped clock could make a slot used by this call the LRU victim)
   unsigned long long* clock = nullptr;  // [1]
   int32_t* miss = nullptr;      // [1 + 2*8]: n, then (slot, key)
-  unsigned long long* stats = nullptr;  // [3]: hits, misses, invariant violations (YSKN_Q4_EXPERT_CACHE_CHECK=1)
+  unsigned long long* stats = nullptr;  // hits, misses (including bypass), invariant violations, bypasses
+  Q4XHistory* history = nullptr;  // [M], allocated only for repeat-miss admission
+  int window = 0;                // layer visits, 0 = admit every miss
   int check = 0;                // 1 = verify map/owner/eptr after every resolve (debug, slow)
   const uint4** eptr13 = nullptr;       // [M*256] per-expert w13 pointers (slot or host base)
   const uint4** eptr2 = nullptr;        // [M*256]

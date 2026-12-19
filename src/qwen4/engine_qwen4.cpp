@@ -511,6 +511,118 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
   return w;
 }
 
+Q4XCache make_q4_expert_cache(std::vector<Q4LayerWeights>& layers, int host_layers,
+                            const std::function<void*(size_t)>& alloc_gpu) {
+  const int layer_count = static_cast<int>(layers.size());
+  // Experimental: YSKN_Q4_EXPERT_CACHE_SLOTS=S caches up to S routed experts of the host-resident layers in VRAM (decode only).
+  if (const char* xs = std::getenv("YSKN_Q4_EXPERT_CACHE_SLOTS"); xs && std::atoi(xs) > 0 && host_layers > 0) {
+    VramTag vt_xc("expert cache");
+    Q4XCache c{};
+    c.M = host_layers;
+    if (const char* window = std::getenv("YSKN_Q4_EXPERT_CACHE_WINDOW"); window && *window) {
+      char* end = nullptr;
+      const long visits = std::strtol(window, &end, 10);
+      if (*end || visits < 0 || visits > 65535)
+        throw std::runtime_error("YSKN_Q4_EXPERT_CACHE_WINDOW must be an integer in [0, 65535]");
+      c.window = static_cast<int>(visits);
+    }
+    // At least 16 slots (one call resolves up to 8 experts and never evicts its own); more slots than cached experts
+    // (256 per layer) would never be used.
+    c.S = std::min(std::max(16, std::atoi(xs)), c.M * 256);
+    c.L0 = layer_count - c.M;
+    std::vector<const uint4*> h_b13(c.M), h_b2(c.M);
+    std::vector<unsigned long long> h_n13(c.M), h_n2(c.M);
+    for (int l = 0; l < c.M; ++l) {
+      const auto& mw = layers[size_t(c.L0 + l)].moe_lnord;
+      if (!layers[size_t(c.L0 + l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno)
+        throw std::runtime_error("YSKN_Q4_EXPERT_CACHE_SLOTS: host layer " + std::to_string(c.L0 + l) + " is not LNORD");
+      h_b13[l] = mw.w13_lno;
+      h_b2[l] = mw.w2_lno;
+      h_n13[l] = q4_lnord_matrix_bytes(2 * mw.I, mw.H, mw.effective_k_w13()) / 16;
+      h_n2[l] = q4_lnord_matrix_bytes(mw.H, mw.I, mw.effective_k_w2()) / 16;
+      c.slot13 = std::max(c.slot13, h_n13[l]);
+      c.slot2 = std::max(c.slot2, h_n2[l]);
+    }
+    const size_t pool_bytes = size_t(c.S) * size_t(c.slot13 + c.slot2) * 16;
+    try {
+      c.pool13 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot13 * 16));
+      c.pool2 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot2 * 16));
+    } catch (const std::runtime_error& ex) {
+      // Keeps the original text (a load out of device memory is recognised by it) and names what did not fit.
+      throw std::runtime_error(std::string(ex.what()) + " (expert cache: " + std::to_string(c.S) + " slots need " +
+                               std::to_string(pool_bytes >> 20) + " MiB of VRAM; use fewer slots or more host expert layers)");
+    }
+    c.map = static_cast<int32_t*>(alloc_gpu(size_t(c.M) * 256 * sizeof(int32_t)));
+    c.owner = static_cast<int32_t*>(alloc_gpu(size_t(c.S) * sizeof(int32_t)));
+    c.stamp = static_cast<unsigned long long*>(alloc_gpu(size_t(c.S) * sizeof(unsigned long long)));
+    c.clock = static_cast<unsigned long long*>(alloc_gpu(sizeof(unsigned long long)));
+    c.miss = static_cast<int32_t*>(alloc_gpu(17 * sizeof(int32_t)));
+    c.stats = static_cast<unsigned long long*>(alloc_gpu(4 * sizeof(unsigned long long)));
+    if (c.window) {
+      const size_t bytes = size_t(c.M) * sizeof(Q4XHistory);
+      c.history = static_cast<Q4XHistory*>(alloc_gpu(bytes));
+      ck(cudaMemset(c.history, 0, bytes), "xcache history");
+    }
+    if (const char* ck_env = std::getenv("YSKN_Q4_EXPERT_CACHE_CHECK"); ck_env && std::atoi(ck_env) > 0) c.check = 1;
+    // Test hook: start the clock elsewhere (e.g. 4294967000 to cross the 32-bit boundary within a run).
+    unsigned long long clock0 = 0;
+    if (const char* c0 = std::getenv("YSKN_Q4_EXPERT_CACHE_CLOCK0"); c0 && *c0) clock0 = std::strtoull(c0, nullptr, 10);
+    auto** e13 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * 256 * sizeof(void*)));
+    auto** e2 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * 256 * sizeof(void*)));
+    auto** b13 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * sizeof(void*)));
+    auto** b2 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * sizeof(void*)));
+    auto* n13 = static_cast<unsigned long long*>(alloc_gpu(size_t(c.M) * sizeof(unsigned long long)));
+    auto* n2 = static_cast<unsigned long long*>(alloc_gpu(size_t(c.M) * sizeof(unsigned long long)));
+    std::vector<const uint4*> h_e13(size_t(c.M) * 256), h_e2(size_t(c.M) * 256);
+    for (int l = 0; l < c.M; ++l)
+      for (int e = 0; e < 256; ++e) {
+        h_e13[size_t(l) * 256 + e] = h_b13[l] + size_t(e) * h_n13[l];
+        h_e2[size_t(l) * 256 + e] = h_b2[l] + size_t(e) * h_n2[l];
+      }
+    ck(cudaMemset(c.map, 0xFF, size_t(c.M) * 256 * sizeof(int32_t)), "xcache map");
+    ck(cudaMemset(c.owner, 0xFF, size_t(c.S) * sizeof(int32_t)), "xcache owner");
+    {
+      // Unused slots start at clock0 (the oldest possible), so they are taken before any used slot.
+      std::vector<unsigned long long> h_stamp(size_t(c.S), clock0);
+      ck(cudaMemcpy(c.stamp, h_stamp.data(), h_stamp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache stamp");
+    }
+    ck(cudaMemcpy(c.clock, &clock0, sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache clock");
+    ck(cudaMemset(c.miss, 0, 17 * sizeof(int32_t)), "xcache miss");
+    ck(cudaMemset(c.stats, 0, 4 * sizeof(unsigned long long)), "xcache stats");
+    ck(cudaMemcpy(e13, h_e13.data(), h_e13.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr13");
+    ck(cudaMemcpy(e2, h_e2.data(), h_e2.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr2");
+    ck(cudaMemcpy(b13, h_b13.data(), h_b13.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache base13");
+    ck(cudaMemcpy(b2, h_b2.data(), h_b2.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache base2");
+    ck(cudaMemcpy(n13, h_n13.data(), h_n13.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache n13");
+    ck(cudaMemcpy(n2, h_n2.data(), h_n2.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache n2");
+    c.eptr13 = e13;
+    c.eptr2 = e2;
+    c.base13 = b13;
+    c.base2 = b2;
+    c.n13 = n13;
+    c.n2 = n2;
+    // Experimental: YSKN_Q4_EXPERT_CACHE_PREFILL=1 also lets the T > 1 kernels read the experts that are in a slot (read only).
+    bool xc_prefill = false;
+    if (const char* xp = std::getenv("YSKN_Q4_EXPERT_CACHE_PREFILL"); xp && std::atoi(xp) > 0) xc_prefill = true;
+    for (int l = 0; l < c.M; ++l) {
+      auto& mw = layers[size_t(c.L0 + l)].moe_lnord;
+      mw.w13_eptr = e13 + size_t(l) * 256;
+      mw.w2_eptr = e2 + size_t(l) * 256;
+      if (xc_prefill) {
+        mw.w13_eptr_mt = mw.w13_eptr;
+        mw.w2_eptr_mt = mw.w2_eptr;
+      }
+    }
+    std::printf("[EngineQwen4] expert cache: %d slots (%.1f MiB VRAM) for the last %d host layers (%d..%d), %s%s\n",
+                c.S, double(pool_bytes) / 1048576.0, c.M, c.L0, layer_count - 1,
+                xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
+    if (c.window) std::printf("[EngineQwen4] expert cache admission: adaptive, %d layer visits\n", c.window);
+    std::fflush(stdout);
+    return c;
+  }
+  return {};
+}
+
 EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_path,
                          int max_ctx, bool use_rotg4, const std::string& dflash2_path,
                          int ple_mode_req)
@@ -1082,99 +1194,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
                 host_expert_layers_, double(host_expert_bytes_) / 1048576.0);
     std::fflush(stdout);
   }
-  // Experimental: YSKN_Q4_EXPERT_CACHE_SLOTS=S caches up to S routed experts of the host-resident layers in VRAM (decode only).
-  if (const char* xs = std::getenv("YSKN_Q4_EXPERT_CACHE_SLOTS"); xs && std::atoi(xs) > 0 && host_expert_layers_ > 0) {
-    VramTag vt_xc("expert cache");
-    Q4XCache c{};
-    c.M = host_expert_layers_;
-    // At least 16 slots (one call resolves up to 8 experts and never evicts its own); more slots than cached experts
-    // (256 per layer) would never be used.
-    c.S = std::min(std::max(16, std::atoi(xs)), c.M * 256);
-    c.L0 = L_ - c.M;
-    std::vector<const uint4*> h_b13(c.M), h_b2(c.M);
-    std::vector<unsigned long long> h_n13(c.M), h_n2(c.M);
-    for (int l = 0; l < c.M; ++l) {
-      const auto& mw = layers_[size_t(c.L0 + l)].moe_lnord;
-      if (!layers_[size_t(c.L0 + l)].moe_is_lnord || !mw.w13_lno || !mw.w2_lno)
-        throw std::runtime_error("YSKN_Q4_EXPERT_CACHE_SLOTS: host layer " + std::to_string(c.L0 + l) + " is not LNORD");
-      h_b13[l] = mw.w13_lno;
-      h_b2[l] = mw.w2_lno;
-      h_n13[l] = q4_lnord_matrix_bytes(2 * mw.I, mw.H, mw.effective_k_w13()) / 16;
-      h_n2[l] = q4_lnord_matrix_bytes(mw.H, mw.I, mw.effective_k_w2()) / 16;
-      c.slot13 = std::max(c.slot13, h_n13[l]);
-      c.slot2 = std::max(c.slot2, h_n2[l]);
-    }
-    const size_t pool_bytes = size_t(c.S) * size_t(c.slot13 + c.slot2) * 16;
-    try {
-      c.pool13 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot13 * 16));
-      c.pool2 = static_cast<uint4*>(alloc_gpu(size_t(c.S) * c.slot2 * 16));
-    } catch (const std::runtime_error& ex) {
-      // Keeps the original text (a load out of device memory is recognised by it) and names what did not fit.
-      throw std::runtime_error(std::string(ex.what()) + " (expert cache: " + std::to_string(c.S) + " slots need " +
-                               std::to_string(pool_bytes >> 20) + " MiB of VRAM; use fewer slots or more host expert layers)");
-    }
-    c.map = static_cast<int32_t*>(alloc_gpu(size_t(c.M) * 256 * sizeof(int32_t)));
-    c.owner = static_cast<int32_t*>(alloc_gpu(size_t(c.S) * sizeof(int32_t)));
-    c.stamp = static_cast<unsigned long long*>(alloc_gpu(size_t(c.S) * sizeof(unsigned long long)));
-    c.clock = static_cast<unsigned long long*>(alloc_gpu(sizeof(unsigned long long)));
-    c.miss = static_cast<int32_t*>(alloc_gpu(17 * sizeof(int32_t)));
-    c.stats = static_cast<unsigned long long*>(alloc_gpu(3 * sizeof(unsigned long long)));
-    if (const char* ck_env = std::getenv("YSKN_Q4_EXPERT_CACHE_CHECK"); ck_env && std::atoi(ck_env) > 0) c.check = 1;
-    // Test hook: start the clock elsewhere (e.g. 4294967000 to cross the 32-bit boundary within a run).
-    unsigned long long clock0 = 0;
-    if (const char* c0 = std::getenv("YSKN_Q4_EXPERT_CACHE_CLOCK0"); c0 && *c0) clock0 = std::strtoull(c0, nullptr, 10);
-    auto** e13 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * 256 * sizeof(void*)));
-    auto** e2 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * 256 * sizeof(void*)));
-    auto** b13 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * sizeof(void*)));
-    auto** b2 = static_cast<const uint4**>(alloc_gpu(size_t(c.M) * sizeof(void*)));
-    auto* n13 = static_cast<unsigned long long*>(alloc_gpu(size_t(c.M) * sizeof(unsigned long long)));
-    auto* n2 = static_cast<unsigned long long*>(alloc_gpu(size_t(c.M) * sizeof(unsigned long long)));
-    std::vector<const uint4*> h_e13(size_t(c.M) * 256), h_e2(size_t(c.M) * 256);
-    for (int l = 0; l < c.M; ++l)
-      for (int e = 0; e < 256; ++e) {
-        h_e13[size_t(l) * 256 + e] = h_b13[l] + size_t(e) * h_n13[l];
-        h_e2[size_t(l) * 256 + e] = h_b2[l] + size_t(e) * h_n2[l];
-      }
-    ck(cudaMemset(c.map, 0xFF, size_t(c.M) * 256 * sizeof(int32_t)), "xcache map");
-    ck(cudaMemset(c.owner, 0xFF, size_t(c.S) * sizeof(int32_t)), "xcache owner");
-    {
-      // Unused slots start at clock0 (the oldest possible), so they are taken before any used slot.
-      std::vector<unsigned long long> h_stamp(size_t(c.S), clock0);
-      ck(cudaMemcpy(c.stamp, h_stamp.data(), h_stamp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache stamp");
-    }
-    ck(cudaMemcpy(c.clock, &clock0, sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache clock");
-    ck(cudaMemset(c.miss, 0, 17 * sizeof(int32_t)), "xcache miss");
-    ck(cudaMemset(c.stats, 0, 3 * sizeof(unsigned long long)), "xcache stats");
-    ck(cudaMemcpy(e13, h_e13.data(), h_e13.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr13");
-    ck(cudaMemcpy(e2, h_e2.data(), h_e2.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache eptr2");
-    ck(cudaMemcpy(b13, h_b13.data(), h_b13.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache base13");
-    ck(cudaMemcpy(b2, h_b2.data(), h_b2.size() * sizeof(void*), cudaMemcpyHostToDevice), "xcache base2");
-    ck(cudaMemcpy(n13, h_n13.data(), h_n13.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache n13");
-    ck(cudaMemcpy(n2, h_n2.data(), h_n2.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "xcache n2");
-    c.eptr13 = e13;
-    c.eptr2 = e2;
-    c.base13 = b13;
-    c.base2 = b2;
-    c.n13 = n13;
-    c.n2 = n2;
-    // Experimental: YSKN_Q4_EXPERT_CACHE_PREFILL=1 also lets the T > 1 kernels read the experts that are in a slot (read only).
-    bool xc_prefill = false;
-    if (const char* xp = std::getenv("YSKN_Q4_EXPERT_CACHE_PREFILL"); xp && std::atoi(xp) > 0) xc_prefill = true;
-    for (int l = 0; l < c.M; ++l) {
-      auto& mw = layers_[size_t(c.L0 + l)].moe_lnord;
-      mw.w13_eptr = e13 + size_t(l) * 256;
-      mw.w2_eptr = e2 + size_t(l) * 256;
-      if (xc_prefill) {
-        mw.w13_eptr_mt = mw.w13_eptr;
-        mw.w2_eptr_mt = mw.w2_eptr;
-      }
-    }
-    xcache_ = c;
-    std::printf("[EngineQwen4] expert cache: %d slots (%.1f MiB VRAM) for the last %d host layers (%d..%d), %s%s\n",
-                c.S, double(pool_bytes) / 1048576.0, c.M, c.L0, L_ - 1,
-                xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
-    std::fflush(stdout);
-  }
+  xcache_ = make_q4_expert_cache(layers_, host_expert_layers_, [this](size_t bytes) { return alloc_gpu(bytes); });
   vram_trace_phase("activations", vram_bytes());
   VramTag vt_act("activations(kTmax)");
   d_ids_ = static_cast<int32_t*>(alloc_gpu(kTmax * sizeof(int32_t)));
@@ -1335,11 +1355,12 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
 
 EngineQwen4::~EngineQwen4() {
   if (xcache_.stats != nullptr) {
-    unsigned long long st[3] = {0, 0, 0};
+    unsigned long long st[4]{};
     if (cudaMemcpy(st, xcache_.stats, sizeof(st), cudaMemcpyDeviceToHost) == cudaSuccess) {
       std::printf("[EngineQwen4] expert cache stats: hits=%llu misses=%llu (%.2f%% hit)", st[0], st[1],
                   (st[0] + st[1]) ? 100.0 * double(st[0]) / double(st[0] + st[1]) : 0.0);
       if (xcache_.check) std::printf(" invariant_violations=%llu", st[2]);
+      if (xcache_.window) std::printf(" fills=%llu bypasses=%llu", st[1] - st[3], st[3]);
       std::printf("\n");
       std::fflush(stdout);
     } else {
