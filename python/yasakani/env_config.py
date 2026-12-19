@@ -85,6 +85,11 @@ ENV_CATALOG: Dict[str, EnvSpec] = {
         description="Qwen4 QSA KV cache representation (rotg4 or bf16)",
         default="rotg4",
     ),
+    "YSKN_Q4_KV_CONTROL_FD": EnvSpec(
+        canonical="YSKN_Q4_KV_CONTROL_FD",
+        description="Inherited private Unix datagram descriptor for Qwen4 dynamic KV limits",
+        secret=True,
+    ),
     "YSKN_DRAFT": EnvSpec(
         canonical="YSKN_DRAFT",
         legacy=("YASAKANI_DRAFT",),

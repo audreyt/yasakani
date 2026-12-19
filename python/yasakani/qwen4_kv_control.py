@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Optional private supervisor channel for a single dynamic Qwen4 engine."""
+
+from __future__ import annotations
+
+import os
+import socket
+from typing import Protocol
+
+from ._native import YasakaniError
+
+
+class KvEngine(Protocol):
+    def kv_control(self, *, limit: int = 0) -> dict[str, int]: ...
+
+
+class GenerationLock(Protocol):
+    def acquire(self, blocking: bool = True) -> bool: ...
+    def release(self) -> None: ...
+
+
+def inherited_socket() -> socket.socket:
+    """Take ownership of one end of a supervisor-created Unix datagram pair."""
+    raw = os.environ.pop("YSKN_Q4_KV_CONTROL_FD")
+    if os.name != "posix" or not raw.isascii() or not raw.isdecimal() or len(raw) > 10:
+        raise YasakaniError("KV control requires an inherited Unix socket descriptor")
+    fd = int(raw)
+    if not 3 <= fd <= 2**31 - 1:
+        raise YasakaniError("Invalid KV control descriptor")
+    try:
+        channel = socket.socket(fileno=fd)
+        try:
+            if (
+                channel.family != socket.AF_UNIX
+                or channel.type != socket.SOCK_DGRAM
+                or channel.getsockname()
+                or channel.getpeername()
+            ):
+                raise YasakaniError(
+                    "KV control requires an anonymous Unix datagram pair"
+                )
+            channel.set_inheritable(False)
+            channel.setblocking(False)
+            return channel
+        except (OSError, YasakaniError):
+            channel.close()
+            raise
+    except OSError as exc:
+        raise YasakaniError("Cannot open KV control socket") from exc
+
+
+def _reply(request: bytes, engine: KvEngine, generation: GenerationLock) -> bytes:
+    limit = 0
+    if request != b"status":
+        digits = request.removeprefix(b"limit ")
+        if (
+            digits == request
+            or len(digits) > 7
+            or not digits.isdigit()
+            or digits.startswith(b"0")
+        ):
+            return b"invalid"
+        limit = int(digits)
+    if not generation.acquire(blocking=False):
+        return b"busy"
+    try:
+        info = engine.kv_control(limit=limit)
+    except (YasakaniError, ValueError):
+        return b"refused"
+    finally:
+        generation.release()
+    return (
+        f"ok {info['capacity']} {info['limit']} {info['position']} {info['mapped_bytes']}"
+    ).encode("ascii")
+
+
+def service_control(
+    channel: socket.socket, engine: KvEngine, generation: GenerationLock
+) -> None:
+    """Handle at most one datagram. A slow or departed supervisor cannot stop inference."""
+    try:
+        # Read more than the longest valid message so truncation cannot create a command.
+        request = channel.recv(64)
+        channel.send(_reply(request, engine, generation))
+    except (BlockingIOError, ConnectionError):
+        return
