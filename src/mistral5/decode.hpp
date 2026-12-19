@@ -10,10 +10,12 @@ namespace yskn::nano {
 struct Request {
     std::vector<Token> prompt;
     int limit = 512;
+    std::string cache;
     basalt::kernels::SamplerParams sampling{};
     Request() { sampling.greedy = true; sampling.temperature = 0; }
 };
 
+class Prefix;
 struct Engine {
     basalt::model::ModelSession& session;
     int context;
@@ -22,6 +24,7 @@ struct Engine {
     const int capacity = context;
     int idle_context = -1;
     bool sleeping = false;
+    Prefix* prefix = nullptr;
 
     void trim(int positions);
     void low_memory(bool low);
@@ -30,6 +33,7 @@ struct Engine {
 
 struct Result {
     int generated = 0, accepted = 0, offered = 0, windows = 0, lookup = 0;
+    size_t reused = 0;
     double prefill_ms = 0, decode_ms = 0;
     bool stopped = false;
     basalt::model::ModelSession::ExpertCounts counts{};

@@ -25,3 +25,19 @@ improve expert residency without decreasing the driver memory counter.
 Build `test_nano_runtime` and run it without a GPU. Its `--serve` mode
 exercises the same protocol against a deterministic host ModelSession;
 it is not a benchmark or a substitute for measuring the real card.
+
+## Carry a text prefix across calls
+
+For a trusted single-user worker start with `--cache-mib 1024` (default 0).
+Pass `cache=projectA` before the IDs in each `GEN`. Only the same key and
+an exact token prefix can hit. The last prompt token is always re-evaluated.
+A matching prefix is copied back from RAM; only the suffix is prefilled.
+`STATUS` reports the saved token count. `FORGET` releases the one in-memory
+checkpoint. `TRIM` and `SLEEP` do not discard it.
+
+The payload budget covers token IDs, model cells and recurrent state. If a
+prefix does not fit it is not saved. A new snapshot replaces the previous
+one; there is no disk persistence or implicit reuse without a key. The key
+is an isolation hint, not authentication. Do not share this worker between
+untrusted clients. A restored prefix can change subsequent expert placement,
+so use `--diag-tier-frozen` for numerical comparisons.

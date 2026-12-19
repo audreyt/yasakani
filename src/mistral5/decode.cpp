@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decode.hpp"
+#include "prefix.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include <chrono>
 
@@ -79,15 +80,22 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
     const int cap = std::min(max_rows, e.session.max_verify_window());
     const auto start = Clock::now();
     const int before = static_cast<int>(q.prompt.size()) - 1;
-    if (before) {
+    Result result;
+    const auto prefix = Tokens(q.prompt).first(q.prompt.size() - 1);
+    if (!q.cache.empty()) {
+        if (!e.prefix || !e.prefix->budget) throw std::invalid_argument("enable --cache-mib first");
+        result.reused = e.prefix->restore(e.session, q.cache, prefix);
+    }
+    if (prefix.size() > result.reused) {
         basalt::model::PrefillRequest p;
-        p.tokens = q.prompt.data();
-        p.n_tokens = before;
+        p.pos = static_cast<int64_t>(result.reused);
+        p.tokens = q.prompt.data() + result.reused;
+        p.n_tokens = static_cast<int>(prefix.size() - result.reused);
         p.rows_after = 0;
         require(e.session.prefill_chunk(p));
         e.session.end_prompt();
+        if (!q.cache.empty()) e.prefix->save(e.session, q.cache, prefix);
     }
-    Result result;
     History history(Tokens(q.prompt).first(before));
     Token anchor = q.prompt.back();
     auto sampler = q.sampling;

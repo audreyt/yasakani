@@ -8,7 +8,7 @@ set(BASALT_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/tools")
 set(BUILD_TESTING OFF)
 add_subdirectory("${YSKN_MISTRAL5_CORE}" compute EXCLUDE_FROM_ALL)
 
-add_executable(yskn_nano main.cpp decode.cpp)
+add_executable(yskn_nano main.cpp decode.cpp prefix.cpp)
 target_link_libraries(yskn_nano PRIVATE models CUDA::cudart_static)
 target_compile_options(yskn_nano PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(yskn_nano PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

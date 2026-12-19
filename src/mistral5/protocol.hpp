@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "decode.hpp"
+#include "prefix.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -51,6 +52,12 @@ inline Request parse_request(const std::string& line, int vocab) {
         else if (key == "top_k") s.top_k = number<int>(val);
         else if (key == "top_p") s.top_p = number<float>(val);
         else if (key == "seed") { s.seed = number<uint64_t>(val); seeded = true; }
+        else if (key == "cache") {
+            if (val.empty() || val.size() > 64 || !q.cache.empty() ||
+                val.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string_view::npos)
+                throw std::invalid_argument("invalid cache key");
+            q.cache = val;
+        }
         else throw std::invalid_argument("unsupported sampling key: " + key);
     }
     if (q.prompt.empty() || q.limit <= 0) throw std::invalid_argument("empty prompt or nonpositive limit");
@@ -80,6 +87,8 @@ inline bool control(Engine& engine, const std::string& line) {
         }
     } else if (in >> extra) {
         throw std::invalid_argument("unexpected control argument");
+    } else if (op == "FORGET") {
+        if (engine.prefix) engine.prefix->clear();
     } else if (op == "TRIM") {
         engine.trim(0);
     } else if (op == "SLEEP") {
@@ -94,9 +103,9 @@ inline bool control(Engine& engine, const std::string& line) {
     }
     const auto cards = engine.session.experts_by_card();
     const auto slots = cards.empty() ? -1LL : static_cast<long long>(cards.front().slots);
-    std::printf("STATUS capacity=%d limit=%d sleeping=%d experts=%lld %s\n",
+    std::printf("STATUS capacity=%d limit=%d sleeping=%d experts=%lld cached=%zu %s\n",
                 engine.capacity, engine.context, int(engine.sleeping), slots,
-                engine.session.kv_pool_line().c_str());
+                engine.prefix ? engine.prefix->size() : 0, engine.session.kv_pool_line().c_str());
     return true;
 }
 
@@ -116,7 +125,7 @@ inline void serve(Engine& engine, int vocab) {
             std::printf("DONE %d %zu %.3f %.3f %s %d %d 0 %lld %lld 0 %lld 0 %zu %lld %d %.3f\n",
                         r.generated, q.prompt.size(), r.prefill_ms, r.decode_ms, r.stopped ? "stop" : "length",
                         r.accepted, r.offered, (long long)r.counts.hits, (long long)r.counts.lookups,
-                        (long long)r.counts.files, q.prompt.size() - 1, (long long)r.counts.offloaded,
+                        (long long)r.counts.files, q.prompt.size() - 1 - r.reused, (long long)r.counts.offloaded,
                         r.windows, r.prefill_ms);
         } catch (const std::invalid_argument& error) {
             std::printf("ERR %s\n", error.what());

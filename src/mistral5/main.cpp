@@ -22,6 +22,7 @@ namespace fs = std::filesystem;
 struct Options {
     std::string model, prompt, log, kv = "int8";
     bool server = false, inspect = false, tokenize = false, frozen = false;
+    int cache_mib = 0;
     int context = 32768, limit = 512, workers = 0, idle_context = -1;
 };
 
@@ -40,6 +41,7 @@ Options parse(int argc, char** argv) {
             else if (key == "--prompt") o.prompt = value;
             else if (key == "--draft-log") o.log = value;
             else if (key == "--max-context") o.context = number<int>(value);
+            else if (key == "--cache-mib") o.cache_mib = number<int>(value);
             else if (key == "--idle-context") {
                 o.idle_context = number<int>(value);
                 if (o.idle_context < 0) throw std::invalid_argument("invalid idle context");
@@ -54,7 +56,7 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("use --model PACK and either --prompt TEXT [--tokenize] or --serve");
     if ((o.kv != "int8" && o.kv != "fp8") || o.context < 1024 || o.context > 1048576 ||
         o.limit < 1 || o.workers < 0 || o.workers > 256 || o.idle_context > o.context ||
-        (!o.server && o.idle_context >= 0))
+        o.cache_mib < 0 || o.cache_mib > 65536 || (!o.server && (o.idle_context >= 0 || o.cache_mib)))
         throw std::invalid_argument("invalid KV format, context, token limit or worker count");
     return o;
 }
@@ -175,6 +177,9 @@ int run(const Options& o) {
     }
     Engine engine{*started.sessions.front(), o.context, text.eos, log.get()};
     engine.idle_context = o.idle_context;
+    Prefix prefix;
+    prefix.budget = static_cast<size_t>(o.cache_mib) << 20;
+    engine.prefix = &prefix;
     std::fprintf(stderr, "YASAKANI Nano: %s, %s KV, %d context, %d verify rows\n",
                  id.quant.c_str(), o.kv.c_str(), engine.context, engine.session.max_verify_window());
     if (o.server) {
@@ -195,6 +200,7 @@ int main(int argc, char** argv) try {
         std::puts("yskn_nano --model PACK (--prompt TEXT [--tokenize] [--max-new N] | --serve)\n"
                   "          [--max-context N] [--kv int8|fp8] [--gpu 0] [--workers N] [--draft-log FILE]\n"
                   "          [--idle-context N]   trim unused KV after long --serve requests\n"
+                  "          [--cache-mib N]      opt into one bounded RAM prefix checkpoint\n"
                   "          [--diag-tier-frozen]  fix expert placement for numerical parity checks");
         return 0;
     }

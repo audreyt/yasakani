@@ -3,6 +3,16 @@
 #include "../protocol.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 
+namespace yskn::nano {
+// Stand in for a single GPU region without importing the CUDA runtime.
+void snapshot_out(const basalt::core::RunningState& state, uint8_t* bytes) {
+    std::memcpy(bytes, state.regions.at(0).dev, state.bytes());
+}
+void snapshot_in(const basalt::core::RunningState& state, const uint8_t* bytes) {
+    std::memcpy(state.regions.at(0).dev, bytes, state.bytes());
+}
+}
+
 namespace basalt::kernels {
 unsigned long long wait_abort_code() { return 0; }
 std::string wait_abort_text(unsigned long long) { return "unexpected device timeout"; }
@@ -21,6 +31,24 @@ struct Session : basalt::model::ModelSession {
     int64_t backed = 0;
     int64_t slots = 16;
     int64_t ceiling = 1048576;
+    int recurrent = 0, cells = 0;
+    int64_t read = 0;
+    size_t cells_bytes(int64_t) const override { return 4; }
+    Call running_state(int64_t, bool, basalt::core::RunningState& state) override {
+        state.regions.push_back({&recurrent, sizeof(recurrent)});
+        return {};
+    }
+    Call save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t n) override {
+        auto& row = kv.emplace_back();
+        row.cells = n;
+        row.format = cells;
+        return {};
+    }
+    Call restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t n) override {
+        check(kv.at(0).cells == n, "wrong restored length");
+        cells = kv.at(0).format;
+        return kv_back(n);
+    }
 
     Call kv_back(int64_t end) override {
         if (end > ceiling) return {Status::Refused, "out of pages"};
@@ -36,11 +64,18 @@ struct Session : basalt::model::ModelSession {
     std::vector<CardExperts> experts_by_card() const override { return {{0, slots, 0}}; }
     std::string kv_pool_line() const override { return "backed=" + std::to_string(backed); }
     Call prefill_chunk(const basalt::model::PrefillRequest& p) override {
+        if (p.pos == 0) recurrent = cells = 0;
+        read += p.n_tokens;
+        for (int i = 0; i < p.n_tokens; ++i) {
+            recurrent = (31 * recurrent + p.tokens[i]) % 97;
+            cells = (cells + p.tokens[i]) % 89;
+        }
         return kv_back(p.pos + p.n_tokens);
     }
     Call decode_window(const basalt::model::DecodeRequest& r) override {
         if (auto b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
-        for (int i = 0; i < r.n_tokens; ++i) r.row_tokens[i] = r.tokens[i] + 1;
+        for (int i = 0; i < r.n_tokens; ++i)
+            r.row_tokens[i] = r.tokens[i] + 1 + cells + recurrent;
         return {};
     }
 };
@@ -55,6 +90,9 @@ void refused(F fn) {
 int main(int argc, char** argv) try {
     Session s;
     yskn::nano::Engine e{s, 1048576, 2, nullptr};
+    yskn::nano::Prefix prefix;
+    e.prefix = &prefix;
+    prefix.budget = 1024;
     if (argc == 2 && std::string_view(argv[1]) == "--serve") {
         yskn::nano::serve(e, 262144);
         return 0;
@@ -84,6 +122,29 @@ int main(int argc, char** argv) try {
     e.finish_request(5);
     check(s.backed == 1, "unused KV retained after long turn");
     std::puts("PASS: elastic KV, admission, expert lending, sleep and recovery");
+    auto reply = [&](const char* line, size_t reused) {
+        std::vector<Token> tokens;
+        const auto request = parse_request(line, 100);
+        auto result = generate(e, request, [&](Tokens t) { tokens.insert(tokens.end(), t.begin(), t.end()); });
+        check(result.reused == reused, "incorrect prefix hit");
+        return tokens;
+    };
+    const auto cold = reply("GEN 3 cache=A 4,5,6", 0);
+    control(e, "TRIM");
+    s.recurrent = s.cells = -20;
+    const auto old_reads = s.read;
+    check(reply("GEN 3 cache=A 4,5,6", 2) == cold && s.read == old_reads, "cold vs restored");
+    const auto warm = reply("GEN 3 cache=A 4,5,9,10", 2);
+    check(s.read == old_reads + 1 && reply("GEN 3 4,5,9,10", 0) == warm, "extended suffix");
+    reply("GEN 3 cache=B 4,5,9,10", 0);
+    reply("GEN 3 cache=B 4,3,9,10", 0);
+    control(e, "FORGET");
+    check(prefix.size() == 0, "forgotten snapshot remained live");
+    prefix.budget = 1;
+    reply("GEN 3 cache=A 4,5,6", 0);
+    check(prefix.size() == 0, "checkpoint exceeded budget");
+    refused([] { parse_request("GEN 1 cache=bad/key 4", 100); });
+    std::puts("PASS: exact-prefix reuse, state and cell restore, suffix reads, isolation and RAM budget");
     return 0;
 } catch (const std::exception& ex) {
     std::fprintf(stderr, "Nano runtime test: %s\n", ex.what());
