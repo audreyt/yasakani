@@ -1,7 +1,8 @@
 # Adjust a Qwen4 KV limit between requests
 
 This optional supervisor interface requires a single Qwen4 CUDA `serve`
-process with dynamic RotG4 KV enabled (PR #122). It is off by default.
+process with dynamic RotG4 KV enabled (v0.7.8 or later). An unset, empty
+or whitespace-only `YSKN_Q4_KV_CONTROL_FD` leaves control disabled.
 There is no HTTP route, named socket, extra thread or automatic policy.
 
 On Unix, start the server with one end of an anonymous datagram pair.
@@ -34,9 +35,15 @@ decimal token count up to the original capacity (no leading zeros). Setting
 the limit trims unused backing to the live prefix. Use `limit` with the
 original capacity to allow growth again; this does not preallocate memory.
 
+With control enabled, `serve` consumes the variable, validates the inherited
+endpoint and sets it nonblocking and close-on-exec (`FD_CLOEXEC`). It rejects
+non-Qwen4 configurations before binding the HTTP port or loading weights.
+The server closes the endpoint on rejection, bind failure or shutdown.
+An invalid descriptor prevents startup. After setup the server also rejects
+a fixed KV engine or a scheduler.
+
 The reply is `ok CAPACITY LIMIT POSITION MAPPED_BYTES`, `busy` (generation
 lock held), `invalid` (bad command), or `refused` (engine error, including
 a limit below the live prefix). A busy command is not queued for retry.
 The server checks one datagram per 100 ms while enabled. A lost reply is
 not proof that a limit was rejected: ask for `status` before relying on it.
-An invalid descriptor, a fixed engine, or a scheduler prevents startup.

@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import threading
 import unittest
 from dataclasses import replace
+from typing import NoReturn
 from unittest.mock import patch
 
 from yasakani import cli_common, server
@@ -16,9 +18,14 @@ from yasakani.qwen4_kv_control import inherited_socket, service_control
 
 
 class Engine:
-    dynamic_kv = True
-    limit = 4096
-    closed = False
+    dynamic_kv: bool = True
+    limit: int = 4096
+    closed: bool = False
+
+    def setup(
+        self, _state: server.ApiState, _cfg: server.ServerConfig, _base: str
+    ) -> tuple[Engine, None, None, list[str]]:
+        return self, None, None, []
 
     def kv_control(self, *, limit: int = 0) -> dict[str, int]:
         if limit:
@@ -85,11 +92,40 @@ class ControlTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(fd)
 
+    def test_empty_descriptor_allows_normal_serve(self) -> None:
+        cfg = server.ServerConfig(port=0)
+        engine = Engine()
+        engine.dynamic_kv = False
+        with (
+            patch.dict(os.environ, YSKN_Q4_KV_CONTROL_FD=""),
+            patch("yasakani.cli._stop_on_signals"),
+            patch("yasakani.cli.time.sleep", side_effect=KeyboardInterrupt),
+        ):
+            rc = cli_common.run_serve(cfg, cfg, engine.setup)
+        self.assertEqual(rc, 0)
+        self.assertTrue(engine.closed)
+
+    def test_non_qwen4_and_bind_failure_close_fd_before_loading(self) -> None:
+        def unexpected_load(_state: server.ApiState, _cfg: server.ServerConfig, _base: str) -> NoReturn:
+            self.fail("loaded weights")
+
+        with server.bind(server.ApiState(server.ServerConfig(port=0))) as listener:
+            for qwen4, reason in ((False, "Qwen4"), (True, "cannot listen")):
+                with self.subTest(qwen4=qwen4):
+                    _, child = self.pair()
+                    fd = child.detach()
+                    cfg = server.ServerConfig(port=listener.server_port, qwen4=qwen4)
+                    with self.assertRaisesRegex(YasakaniError, reason):
+                        _ = cli_common.run_serve(cfg, cfg, unexpected_load)
+                    with self.assertRaises(OSError) as closed:
+                        _ = os.fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+
     def test_fixed_engine_fails_closed(self) -> None:
         _, child = self.pair()
         engine = Engine()
         fd = child.detach()
-        cfg = server.ServerConfig(port=0)
+        cfg = server.ServerConfig(port=0, qwen4=True)
         engine.dynamic_kv = False
         hooks = replace(
             cli_common.hooks_from_cli_module(),
@@ -109,7 +145,7 @@ class ControlTests(unittest.TestCase):
         parent, child = self.pair()
         engine = Engine()
         fd = child.detach()
-        cfg = server.ServerConfig(port=0)
+        cfg = server.ServerConfig(port=0, qwen4=True)
         parent.send(b"limit 1024")
         ticks = 0
 

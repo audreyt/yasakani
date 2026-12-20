@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Protocol
 
 from ._native import YasakaniError
+from .env_config import get_env
 
 
 class KvEngine(Protocol):
@@ -17,6 +20,18 @@ class KvEngine(Protocol):
 class GenerationLock(Protocol):
     def acquire(self, blocking: bool = True) -> bool: ...
     def release(self) -> None: ...
+
+
+@contextmanager
+def control_channel(*, qwen4: bool) -> Generator[socket.socket | None, None, None]:
+    """Own the descriptor across family validation, HTTP bind, setup and serving."""
+    if get_env("YSKN_Q4_KV_CONTROL_FD") is None:
+        yield None
+        return
+    with inherited_socket() as channel:
+        if not qwen4:
+            raise YasakaniError("KV control requires a single dynamic Qwen4 CUDA engine")
+        yield channel
 
 
 def inherited_socket() -> socket.socket:
