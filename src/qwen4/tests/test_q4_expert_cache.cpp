@@ -2,6 +2,7 @@
 // Exercise mapped host reads, VRAM hits and evictions through the production LNORD kernels.
 #include "engine_qwen4.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
