@@ -11,10 +11,18 @@ from typing import Protocol
 
 from ._native import YasakaniError
 from .env_config import get_env
+from .qwen4_native import (
+    STATUS_ERR_CTX_FULL,
+    STATUS_ERR_INVALID_ARG,
+    STATUS_ERR_KV_RESERVE,
+    KvReservationError,
+    Qwen4Error,
+)
 
 
 class KvEngine(Protocol):
     def kv_control(self, *, limit: int = 0) -> dict[str, int]: ...
+    def close(self) -> None: ...
 
 
 class GenerationLock(Protocol):
@@ -80,8 +88,17 @@ def _reply(request: bytes, engine: KvEngine, generation: GenerationLock) -> byte
         return b"busy"
     try:
         info = engine.kv_control(limit=limit)
-    except (YasakaniError, ValueError):
+    except ValueError:
         return b"refused"
+    except Qwen4Error as error:
+        if isinstance(error, KvReservationError) and error.status == STATUS_ERR_KV_RESERVE:
+            return b"refused"
+        if limit and error.status in (STATUS_ERR_INVALID_ARG, STATUS_ERR_CTX_FULL):
+            return b"refused"
+        # A failed VMM unmap poisons the page pool. Retire the handle before
+        # a queued request can take the generation lock.
+        engine.close()
+        return b"fatal"
     finally:
         generation.release()
     return (
@@ -91,14 +108,15 @@ def _reply(request: bytes, engine: KvEngine, generation: GenerationLock) -> byte
 
 def service_control(
     channel: socket.socket, engine: KvEngine, generation: GenerationLock
-) -> None:
-    """Handle at most one datagram. A slow or departed supervisor cannot stop inference."""
+) -> bool:
+    """Handle at most one datagram. Return False only if the engine was retired."""
     try:
         # Read more than the longest valid message so truncation cannot create a command.
         request = channel.recv(64)
     except OSError:
-        return
+        return True
     reply = _reply(request, engine, generation)
-    # Dropping a reply (including ENOBUFS) cannot undo a limit.
+    # Dropping a reply (including ENOBUFS) cannot undo a limit or a fatal error.
     with suppress(OSError):
         _ = channel.send(reply)
+    return reply != b"fatal"

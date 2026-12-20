@@ -645,8 +645,10 @@ def run_serve(
             h.say("stop with Ctrl+C")
             while True:
                 h.sleep(0.1 if kv_channel is not None else 0.5)
-                if kv_channel is not None:
-                    qwen4_kv_control.service_control(kv_channel, eng, state.gen_lock)
+                if kv_channel is not None and not qwen4_kv_control.service_control(kv_channel, eng, state.gen_lock):
+                    eng = None  # Already closed under gen_lock.
+                    h.say("error: fatal KV control failure; restart the server")
+                    return 1
                 if sched is not None and sched.error is not None:
                     h.sleep(1.0)
                     h.say("error: the engine failed (%s); the server stops" % sched.error)

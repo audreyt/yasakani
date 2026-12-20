@@ -42,10 +42,20 @@ The server closes the endpoint on rejection, bind failure or shutdown.
 An invalid descriptor prevents startup. After setup the server also rejects
 a fixed KV engine or a scheduler.
 
-The reply is `ok CAPACITY LIMIT POSITION MAPPED_BYTES`, `busy` (generation
-lock held), `invalid` (bad command), or `refused` (engine error, including
-a limit below the live prefix). A busy command is not queued for retry.
+Each reply is one ASCII datagram:
+
+* `ok CAPACITY LIMIT POSITION MAPPED_BYTES` reports the resulting state.
+* `busy` means generation holds the lock. The command was not queued.
+* `invalid` means the command was malformed.
+* `refused` leaves the engine usable and the live prefix intact. This includes
+  a limit below the live prefix or above capacity, and a pre-write reservation
+  refusal (`KvReservationError`, status `-11`) after successful rollback.
+* `fatal` means the engine can no longer be trusted, for example after a
+  CUDA VMM unmap failure. The server closes the engine under the generation
+  lock, attempts to send `fatal` and exits with status 1. Restart the server
+  with a new socket pair; do not retry against that engine.
+
 The server checks one datagram per 100 ms while enabled. Socket errors
 (including `ENOBUFS`) do not stop inference or reverse a command. If a
 reply is lost, check that the server is still running and ask for `status`
-before relying on a limit.
+before relying on a limit. A lost `fatal` reply does not prevent shutdown.

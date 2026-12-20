@@ -12,7 +12,7 @@ from dataclasses import replace
 from typing import NoReturn
 from unittest.mock import patch
 
-from yasakani import cli_common, server
+from yasakani import cli_common, qwen4_native, server
 from yasakani._native import YasakaniError
 from yasakani.qwen4_kv_control import inherited_socket, service_control
 
@@ -29,8 +29,10 @@ class Engine:
 
     def kv_control(self, *, limit: int = 0) -> dict[str, int]:
         if limit:
-            if not 512 <= limit <= 4096:
-                raise YasakaniError("would discard the live prefix or exceed capacity")
+            if limit < 512:
+                raise qwen4_native.Qwen4Error("live prefix", status=-7)
+            if limit > 4096:
+                raise qwen4_native.Qwen4Error("capacity", status=-1)
             self.limit = limit
         return {
             "capacity": 4096,
@@ -61,8 +63,8 @@ class ControlTests(unittest.TestCase):
         lock = threading.Lock()
 
         def exchange(request: bytes) -> bytes:
-            parent.send(request)
-            service_control(child, engine, lock)
+            _ = parent.send(request)
+            self.assertTrue(service_control(child, engine, lock))
             return parent.recv(128)
 
         with lock:
@@ -76,6 +78,11 @@ class ControlTests(unittest.TestCase):
         ):
             self.assertEqual(exchange(bad), b"invalid")
         self.assertEqual(exchange(b"limit 511"), b"refused")
+        self.assertEqual(exchange(b"limit 4097"), b"refused")
+        refusal = qwen4_native.KvReservationError("OOM", status=-11)
+        with patch.object(engine, "kv_control", side_effect=refusal):
+            self.assertEqual(exchange(b"limit 1024"), b"refused")
+        self.assertFalse(engine.closed)
         self.assertEqual(exchange(b"status"), b"ok 4096 4096 512 65536")
         self.assertEqual(exchange(b"limit 512"), b"ok 4096 512 512 65536")
         self.assertEqual(exchange(b"limit 4096"), b"ok 4096 4096 512 65536")
@@ -86,12 +93,12 @@ class ControlTests(unittest.TestCase):
         lock = threading.Lock()
         _ = parent.send(b"limit 1024")
         with patch.object(socket.socket, "recv", side_effect=OSError(errno.EIO, "read")):
-            service_control(child, engine, lock)
+            self.assertTrue(service_control(child, engine, lock))
         self.assertEqual(engine.limit, 4096)
         with patch.object(socket.socket, "send", side_effect=OSError(errno.ENOBUFS, "full")):
-            service_control(child, engine, lock)
+            self.assertTrue(service_control(child, engine, lock))
         _ = parent.send(b"status")
-        service_control(child, engine, lock)
+        self.assertTrue(service_control(child, engine, lock))
         self.assertEqual(parent.recv(128), b"ok 4096 1024 512 65536")
 
     def test_reject_stream(self) -> None:
@@ -134,6 +141,26 @@ class ControlTests(unittest.TestCase):
                     with self.assertRaises(OSError) as closed:
                         _ = os.fstat(fd)
                     self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_fatal_unmap_stops_serve_and_closes_engine(self) -> None:
+        parent, child = self.pair()
+        fd = child.detach()
+        engine = Engine()
+        cfg = server.ServerConfig(port=0, qwen4=True)
+        _ = parent.send(b"limit 1024")
+        error = qwen4_native.Qwen4Error("CUDA KV unmap failed; reopen engine", status=-6)
+        with (
+            patch.object(engine, "kv_control", side_effect=error),
+            patch("yasakani.cli._stop_on_signals"),
+            patch("yasakani.cli.time.sleep", side_effect=[None, KeyboardInterrupt]),
+        ):
+            rc = cli_common.run_serve(cfg, cfg, engine.setup)
+        self.assertEqual(parent.recv(128), b"fatal")
+        self.assertEqual(rc, 1)
+        self.assertTrue(engine.closed)
+        with self.assertRaises(OSError) as closed:
+            _ = os.fstat(fd)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
 
     def test_fixed_engine_fails_closed(self) -> None:
         _, child = self.pair()
