@@ -45,5 +45,7 @@ a fixed KV engine or a scheduler.
 The reply is `ok CAPACITY LIMIT POSITION MAPPED_BYTES`, `busy` (generation
 lock held), `invalid` (bad command), or `refused` (engine error, including
 a limit below the live prefix). A busy command is not queued for retry.
-The server checks one datagram per 100 ms while enabled. A lost reply is
-not proof that a limit was rejected: ask for `status` before relying on it.
+The server checks one datagram per 100 ms while enabled. Socket errors
+(including `ENOBUFS`) do not stop inference or reverse a command. If a
+reply is lost, check that the server is still running and ask for `status`
+before relying on a limit.

@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import socket
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Protocol
 
 from ._native import YasakaniError
@@ -96,6 +96,9 @@ def service_control(
     try:
         # Read more than the longest valid message so truncation cannot create a command.
         request = channel.recv(64)
-        channel.send(_reply(request, engine, generation))
-    except (BlockingIOError, ConnectionError):
+    except OSError:
         return
+    reply = _reply(request, engine, generation)
+    # Dropping a reply (including ENOBUFS) cannot undo a limit.
+    with suppress(OSError):
+        _ = channel.send(reply)

@@ -80,6 +80,20 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(exchange(b"limit 512"), b"ok 4096 512 512 65536")
         self.assertEqual(exchange(b"limit 4096"), b"ok 4096 4096 512 65536")
 
+    def test_socket_errors_do_not_stop_the_next_exchange(self) -> None:
+        parent, child = self.pair()
+        engine = Engine()
+        lock = threading.Lock()
+        _ = parent.send(b"limit 1024")
+        with patch.object(socket.socket, "recv", side_effect=OSError(errno.EIO, "read")):
+            service_control(child, engine, lock)
+        self.assertEqual(engine.limit, 4096)
+        with patch.object(socket.socket, "send", side_effect=OSError(errno.ENOBUFS, "full")):
+            service_control(child, engine, lock)
+        _ = parent.send(b"status")
+        service_control(child, engine, lock)
+        self.assertEqual(parent.recv(128), b"ok 4096 1024 512 65536")
+
     def test_reject_stream(self) -> None:
         reader, writer = socket.socketpair()
         with reader, writer:
