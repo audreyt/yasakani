@@ -22,7 +22,7 @@ if __name__ == "__main__" and not __package__:
 from .nano_codec import Codec
 from .nano_http import LOOPBACK, Server
 from .nano_request import Policy
-from .nano_worker import Worker
+from .nano_worker import Worker, WorkerError
 
 
 def main() -> None:
@@ -31,15 +31,16 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--basalt", type=Path, required=True)
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--cancel", action="store_true", help="require native --cancel-fd and rid support")
     parser.add_argument("--vision", action="store_true")
     parser.add_argument("--cache-mib", type=int, default=0)
     parser.add_argument("--max-context", type=int, default=32768)
     args = parser.parse_args()
-    if not 0 <= args.port <= 65535 or not 1024 <= args.max_context <= 1048576 or args.cache_mib < 0:
+    if not 0 <= args.port <= 65535 or not 1024 <= args.max_context <= 1048576 or not 0 <= args.cache_mib <= 65536:
         parser.error("invalid port, context or cache size")
     engine = args.engine.resolve(strict=True)
     pack = args.model.resolve(strict=True)
-    policy = Policy(args.max_context, args.vision, args.cache_mib)
+    policy = Policy(args.max_context, args.vision, args.cache_mib, cancel=args.cancel)
     codec = Codec.load(args.basalt.resolve(strict=True), pack)
     stopping = threading.Event()
 
@@ -48,10 +49,12 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    with (
-        closing(Worker([str(engine), "--model", str(pack)], policy, stopping)) as worker,
-        Server(args.port, worker, codec) as server,
-    ):
+    try:
+        worker = Worker([str(engine), "--model", str(pack)], policy, stopping)
+    except (WorkerError, OSError) as exc:
+        parser.error(f"worker startup failed ({exc}); check the engine and pack. "
+                     "For stock v0.7.8 omit --cancel, --cache-mib and --vision.")
+    with closing(worker), Server(args.port, worker, codec) as server:
         server.timeout = 0.2
         print(f"Listening on http://{LOOPBACK}:{server.server_address[1]}", flush=True)
         while not stopping.is_set():

@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 from .nano_request import Generation, Policy
@@ -53,21 +54,26 @@ class Worker:
         self.rid = 0
         self.stopping = threading.Event()
         self.buffer = bytearray()
-        self.cancel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self.cancel.setblocking(False)
+        self.cancel: socket.socket | None = None
         args = [*command, "--serve", "--max-context", str(policy.context), "--kv", "int8"]
         if policy.vision:
             args.append("--vision")
         if policy.cache_mib:
             args.extend(["--cache-mib", str(policy.cache_mib)])
-        fd = peer.fileno()
+        descriptors: tuple[int, ...] = ()
         try:
-            with peer:
+            with ExitStack() as startup:
+                if policy.cancel:
+                    self.cancel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                    startup.enter_context(peer)
+                    self.cancel.setblocking(False)
+                    descriptors = (peer.fileno(),)
+                    args.extend(["--cancel-fd", str(peer.fileno())])
                 self.proc = subprocess.Popen(
-                    [*args, "--cancel-fd", str(fd)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    bufsize=0, pass_fds=(fd,))
+                    args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, pass_fds=descriptors)
         except OSError:
-            self.cancel.close()
+            if self.cancel:
+                self.cancel.close()
             raise
         ready = False
         try:
@@ -98,7 +104,8 @@ class Worker:
                     self.proc.kill()
                     self.proc.wait(timeout=2)
         finally:
-            self.cancel.close()
+            if self.cancel:
+                self.cancel.close()
             if self.proc.stdin:
                 self.proc.stdin.close()
             if self.proc.stdout:
@@ -157,7 +164,7 @@ class Worker:
 
     def _exchange(self, sel: selectors.BaseSelector, turn: Turn) -> Result:
         request = turn.request
-        pending = memoryview(request.command(self.rid))
+        pending = memoryview(request.command(self.rid if self.cancel else None))
         deadline = time.monotonic() + self.generation_s
         sel.register(self.writer, selectors.EVENT_WRITE)
         count = 0
@@ -166,9 +173,10 @@ class Worker:
         def disconnect() -> None:
             nonlocal draining, deadline
             sel.unregister(turn.client)
-            self.cancel.send(str(self.rid).encode("ascii"))
             draining = True
-            deadline = time.monotonic() + self.drain_s
+            if self.cancel:
+                self.cancel.send(str(self.rid).encode("ascii"))
+                deadline = time.monotonic() + self.drain_s
 
         while True:
             left = deadline - time.monotonic()
@@ -176,8 +184,11 @@ class Worker:
                 if not draining:
                     disconnect()
                 raise WorkerError("worker timeout")
-            if self.stopping.is_set() and not draining:
-                disconnect()
+            if self.stopping.is_set():
+                if not self.cancel:
+                    raise WorkerError("shutdown during generation")
+                if not draining:
+                    disconnect()
             line = self._line()
             for key, _ in sel.select(0 if line is not None else min(0.2, left)):
                 if key.fileobj is turn.client:

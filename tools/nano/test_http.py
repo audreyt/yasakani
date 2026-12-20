@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools.nano.nano_codec import Call, Codec, Event, Fields, Json, Spans
-from tools.nano.nano_http import CHAT, Server
+from tools.nano.nano_http import CHAT, HEAD_LIMIT, Server
 from tools.nano.nano_request import IMAGE_BYTES, MODEL, Policy
 from tools.nano.nano_worker import Worker, WorkerError
 
@@ -81,7 +81,10 @@ class Fixture:
         with socket.create_server(("127.0.0.1", 0)) as notice:
             notice.settimeout(3)
             fake = Path(__file__).with_name("fake_worker.py")
-            worker = Worker([sys.executable, "-B", str(fake), "--notify", str(notice.getsockname()[1])], policy)
+            command = [sys.executable, "-B", str(fake), "--notify", str(notice.getsockname()[1])]
+            if policy == Policy(1024):
+                command.append("--stock")
+            worker = Worker(command, policy)
             case.addCleanup(worker.close)
             self.notice, _ = notice.accept()
         case.addCleanup(self.notice.close)
@@ -97,9 +100,7 @@ class Fixture:
 
 
 class Local(unittest.TestCase):
-    def __init__(self, methodName: str = "runTest"):
-        super().__init__(methodName)
-        self.fixture: Fixture | None = None
+    fixture: Fixture | None = None
 
     def launch(self, policy: Policy | None = None) -> Fixture:
         self.fixture = Fixture(self, policy or Policy(1024))
@@ -148,8 +149,13 @@ class Local(unittest.TestCase):
     def test_host_origin_fetch_and_no_control_routes(self) -> None:
         fixture = self.launch()
         self.assertEqual(fixture.addr[0], "127.0.0.1")
+        local = f"localhost:{fixture.addr[1]}"
+        ipv6 = f"[::1]:{fixture.addr[1]}"
+        self.assertEqual(self.request(path="/health", Host=local, Origin="http://" + local)[0], 200)
         self.assertEqual(json.loads(self.request(path="/v1/models")[1])["data"][0]["id"], MODEL)
         for header in ({"Host": "rebinding.invalid"}, {"Host": "localhost:1"}, {"Origin": "null"},
+                       {"Host": ipv6, "Origin": "http://" + ipv6}, {"Origin": "http://" + ipv6},
+                       {"Origin": "http://" + local}, {"Origin": "https://evil.example"},
                        {"Origin": "http://localhost:9"}, {"Sec-Fetch-Site": "cross-site"},
                        {"Sec-Fetch-Site": "same-site"}, {"X-Forwarded-For": "127.0.0.1"}):
             with self.subTest(header=header):
@@ -162,7 +168,8 @@ class Local(unittest.TestCase):
         fixture = self.launch()
         for header, code in [("", 411), ("Content-Length: -1", 400), ("Content-Length: 99999999", 413),
                              ("Content-Length: 1\r\nContent-Length: 1", 400), ("Transfer-Encoding: chunked", 400),
-                             ("Host: other", 400), ("Content-Length: 5\r\n\r\n{", 400)]:
+                             ("Host: other", 400), ("Content-Length: 5\r\n\r\n{", 400),
+                             ("X-Large: " + "a" * HEAD_LIMIT, 431)]:
             with self.subTest(header=header), socket.create_connection(fixture.addr, 3) as sock:
                 sock.sendall((f"POST {CHAT} HTTP/1.1\r\nHost: {fixture.host}\r\n"
                               f"Content-Type: application/json\r\n{header}\r\n\r\n").encode())
@@ -185,6 +192,13 @@ class Local(unittest.TestCase):
         self.assertEqual(self.request(chat("1" * 1025))[0], 413)
         self.assertEqual(self.request(b'{"seed":' + b"1" * 1025 + b"}")[0], 413)
 
+    def test_message_and_content_part_limits(self) -> None:
+        self.launch()
+        rows = [{"role": "user", "content": "x"}] * 1025
+        self.assertEqual(self.request(json.dumps({"messages": rows}).encode())[0], 400)
+        parts: list[Json] = [{"type": "text", "text": "x"}]
+        self.assertEqual(self.request(chat(parts * 257))[0], 400)
+
     def test_vision_offsets_expanded_usage_and_opt_in_cache(self) -> None:
         self.launch(Policy(1024, True, 32))
         for kwargs, want in [({}, "off"), ({"prompt_cache_key": "t.0-A_b"}, "t.0-A_b")]:
@@ -195,24 +209,37 @@ class Local(unittest.TestCase):
         parts: list[Json] = [{"type": "text", "text": "[IMG]"}, image(PNG), image(PNG)]
         _, body = self.request(chat(parts, cache_key="safe"))
         self.assertEqual(json.loads(body)["usage"]["prompt_tokens"], 17)
-        for url in ("http://example.test/x", "file:///etc/passwd", "/tmp/foo", "data:image/jpeg;base64,AAAA",
+        for url in ("http://example.test/x", "https://example.com/x.png", "file:///etc/passwd",
+                    "/tmp/foo", "data:image/jpeg;base64,AAAA",
                     "data:image/png;base64,?"):
             self.assertEqual(self.request(chat([image(url)]))[0], 400)
         self.assertEqual(self.request(chat([image(PNG)] * 5))[0], 400)
         big = "data:image/png;base64," + base64.b64encode(bytes(IMAGE_BYTES)).decode()
         self.assertEqual(self.request(chat([image(PNG), image(big)]))[0], 413)
 
-    def test_disconnect_during_prefill_and_decode_drains_before_reuse(self) -> None:
+    def disconnect(self, fixture: Fixture, script: str) -> None:
+        with socket.create_connection(fixture.addr, 3) as sock:
+            body = chat(script, stream=script == "decode")
+            sock.sendall((f"POST {CHAT} HTTP/1.1\r\nHost: {fixture.host}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+            self.assertEqual(fixture.notice.recv(7, socket.MSG_WAITALL), b"started")
+            self.assertEqual(self.request(chat("other"))[0], 503)
+            self.assertEqual(self.request(path="/health")[0], 200)
+
+    def test_stock_disconnect_drains_before_reuse(self) -> None:
         fixture = self.launch()
+        self.disconnect(fixture, "drain")
+        self.assertEqual(self.request(chat("other"))[0], 503)
+        fixture.notice.sendall(b"x")
+        self.assertTrue(fixture.app.admission.acquire(timeout=2))
+        fixture.app.admission.release()
+        self.assertEqual(self.request(chat("next"))[0], 200)
+
+    def test_disconnect_during_prefill_and_decode_drains_before_reuse(self) -> None:
+        fixture = self.launch(Policy(1024, cancel=True))
         fixture.app.worker.drain_s = 0.5
         for script in ("prefill", "decode", "ignore"):
-            with socket.create_connection(fixture.addr, 3) as sock:
-                body = chat(script, stream=script == "decode")
-                sock.sendall((f"POST {CHAT} HTTP/1.1\r\nHost: {fixture.host}\r\nContent-Type: application/json\r\n"
-                              f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
-                self.assertEqual(fixture.notice.recv(7, socket.MSG_WAITALL), b"started")
-                self.assertEqual(self.request(chat("other"))[0], 503)
-                self.assertEqual(self.request(path="/health")[0], 200)
+            self.disconnect(fixture, script)
             self.assertEqual(fixture.notice.recv(9, socket.MSG_WAITALL), b"cancelled")
             self.assertTrue(fixture.app.admission.acquire(timeout=2))
             fixture.app.admission.release()
@@ -229,7 +256,7 @@ class Local(unittest.TestCase):
             fake = Path(__file__).with_name("fake_worker.py")
             with self.assertRaises(WorkerError):
                 Worker([sys.executable, "-B", str(fake), "--bad-ready",
-                        "--notify", str(notice.getsockname()[1])], Policy(1024))
+                        "--notify", str(notice.getsockname()[1])], Policy(1024, cancel=True))
             conn, _ = notice.accept()
             with conn:
                 conn.settimeout(3)
@@ -248,7 +275,7 @@ class Local(unittest.TestCase):
     def test_timeout_or_malformed_output_retires_child(self) -> None:
         for script in ("bad", "eof", "oversize", "ignore"):
             with self.subTest(script=script):
-                fixture = self.launch()
+                fixture = self.launch(Policy(1024, cancel=True))
                 fixture.app.worker.generation_s = 0.25
                 self.assertEqual(self.request(chat(script))[0], 502)
                 self.assertEqual(self.request(path="/health")[0], 503)

@@ -24,6 +24,7 @@ class Policy:
     context: int
     vision: bool = False
     cache_mib: int = 0
+    cancel: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,8 +37,10 @@ class Generation:
     stream: bool
     include_usage: bool
 
-    def command(self, rid: int) -> bytes:
-        words = ["GEN", str(self.limit), *self.options, f"rid={rid}"]
+    def command(self, rid: int | None) -> bytes:
+        words = ["GEN", str(self.limit), *self.options]
+        if rid is not None:
+            words.append(f"rid={rid}")
         words.extend(f"img={offset}:{image.hex()}" for offset, image in self.images)
         words.append(",".join(map(str, self.ids)))
         return (" ".join(words) + "\n").encode("ascii")

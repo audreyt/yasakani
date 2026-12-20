@@ -15,21 +15,26 @@ def main() -> None:
     parser.add_argument("--serve", action="store_true", required=True)
     parser.add_argument("--kv", choices=["int8"], required=True)
     parser.add_argument("--max-context", type=int, required=True)
-    parser.add_argument("--cancel-fd", type=int, required=True)
+    parser.add_argument("--stock", action="store_true")
+    parser.add_argument("--cancel-fd", type=int)
     parser.add_argument("--vision", action="store_true")
     parser.add_argument("--cache-mib", type=int)
     parser.add_argument("--notify", type=int)
     parser.add_argument("--bad-ready", action="store_true")
     args = parser.parse_args()
     with ExitStack() as stack:
-        cancel = stack.enter_context(socket.socket(fileno=args.cancel_fd))
-        cancel.settimeout(5)
+        if args.stock and (args.cancel_fd is not None or args.vision or args.cache_mib):
+            parser.error("stock engine rejects extensions")
+        cancel = None
+        if args.cancel_fd is not None:
+            cancel = stack.enter_context(socket.socket(fileno=args.cancel_fd))
+            cancel.settimeout(5)
         notify = None
         if args.notify:
             notify = stack.enter_context(socket.create_connection(("127.0.0.1", args.notify), timeout=5))
         print("INFO engine=yskn_nano")
         if args.bad_ready:
-            assert notify
+            assert notify and cancel
             notify.sendall(os.getpid().to_bytes(8, "big"))
             print("READY 0 stop", flush=True)
             cancel.recv(128)
@@ -43,9 +48,14 @@ def main() -> None:
             assert op == "GEN"
             opts = dict(word.split("=", 1) for word in flags)
             ids = [int(value) for value in text.split(",")]
-            rid = int(opts["rid"])
-            assert rid > last
-            last = rid
+            if args.stock:
+                assert opts.keys() <= {"temperature", "top_p", "top_k", "seed"}
+            if cancel:
+                rid = int(opts["rid"])
+                assert rid > last
+                last = rid
+            else:
+                assert "rid" not in opts
             pictures = [word[4:].split(":") for word in flags if word.startswith("img=")]
             if pictures:
                 assert args.vision and "cache" not in opts
@@ -54,13 +64,16 @@ def main() -> None:
             if "cache" in opts:
                 assert args.cache_mib
             script = bytes(i for i in ids if i < 256)
-            if script in (b"prefill", b"decode", b"ignore"):
-                assert notify
+            if script == b"drain" and notify:
+                notify.sendall(b"started")
+                assert notify.recv(1) == b"x"
+            if script in (b"prefill", b"decode", b"ignore") and notify:
+                assert cancel
                 if script == b"decode":
                     print("T 88", flush=True)
                 notify.sendall(b"started")
                 got = cancel.recv(128)
-                assert got == str(rid).encode()
+                assert got == str(last).encode()
                 notify.sendall(b"cancelled")
                 if script == b"ignore":
                     cancel.recv(128)
