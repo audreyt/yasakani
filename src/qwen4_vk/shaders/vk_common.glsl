@@ -265,6 +265,8 @@ float q4_subgroup_sum(float v) { return subgroupAdd(v); }
 float q4_subgroup_max(float v) { return subgroupMax(v); }
 uint q4_subgroup_umax(uint v) { return subgroupMax(v); }
 
+// Reserve constant_id = 0 for Q4_USE_DOT4X8 across all Vulkan shaders.
+// runtime/pipelines.cpp overrides it for every pipeline in FP32 fallback mode.
 layout(constant_id = 0) const uint Q4_USE_DOT4X8 = 1u;
 
 int q4_dot4x8_s8(int a, int b) {

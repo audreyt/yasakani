@@ -126,6 +126,8 @@ Pipeline::Pipeline(Context& ctx, const std::string& name, const uint32_t* spirv,
     rssi.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
     rssi.requiredSubgroupSize = 32u;
 
+    // Reserve constant_id = 0 for Q4_USE_DOT4X8 (vk_common.glsl) across all Vulkan shaders.
+    // YSKN_VK_NO_DOT4X8=1 supplies this entry even to shaders that omit the shared header.
     const uint32_t q4_use_dot4x8 = ctx.use_dot4x8() ? 1u : 0u;
     const VkSpecializationMapEntry spec_entry{0u, 0u, sizeof(uint32_t)};
     VkSpecializationInfo spec_info{};
