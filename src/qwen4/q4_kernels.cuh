@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "q4_qsa_causal.hpp"
 
 namespace yskn_q4 {
 
@@ -36,9 +37,17 @@ struct Q4RotG4Layer {
   uint16_t* vring = nullptr;
   int32_t* rtag = nullptr;
   int max_ctx = 0;
-  static constexpr int kSinks = 16;
-  static constexpr int kRing = 512;
-  static constexpr int kRingMask = 511;
+  static constexpr int kSinks = kQsaSinks;
+  static constexpr int kRing = kQsaRing;
+  static constexpr int kRingMask = kRing - 1;
+};
+
+struct Q4QsaPrefillView {
+  int pos0 = 0;
+  int rows = 0;
+  uint16_t* k = nullptr;  // [2, rows, 256]
+  uint16_t* v = nullptr;
+  int32_t* tags = nullptr;  // [rows], absolute position plus one
 };
 
 // ---- Linear / Embed / MoE (`q4_linear_moe.cu`) ----
@@ -257,21 +266,12 @@ void launch_q4_qsa_prep(
     cudaStream_t s,
     float* idx_tail_k_snap8 = nullptr, int32_t* idx_tail_meta_snap8 = nullptr,
     const int32_t* d_mrope_pos3 = nullptr, int rope_delta = 0,
-    const float* idx_split_opt = nullptr);
+    const float* idx_split_opt = nullptr, Q4QsaPrefillView prefill = {});
 
 void launch_q4_qsa_rotg4_snap_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
                                   int n_qsa, cudaStream_t s, int ver_max = 8);
 void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
                                const int32_t* d_n_commit, int n_qsa, cudaStream_t s, int ver_max = 8);
-
-// A zero-based position sees pos + 1 tokens, including the current token.
-__host__ __device__ inline constexpr bool q4_qsa_is_sparse(int pos) {
-  return pos >= 2051;
-}
-
-static_assert(!q4_qsa_is_sparse(2050));
-static_assert(q4_qsa_is_sparse(2051));
-static_assert(q4_qsa_is_sparse(2052));
 
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,
@@ -287,7 +287,8 @@ void launch_q4_qsa_attn(
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch = nullptr, uint16_t* v_dec_scratch = nullptr,
     int host_ctx_len = 0, uint32_t* used_mask_scratch = nullptr,
-    bool force_split = false, Q4QsaRingSnapshot ring_snapshot = {});
+    bool force_split = false, Q4QsaRingSnapshot ring_snapshot = {},
+    Q4QsaPrefillView prefill = {});
 
 void q4_set_pdl_mask(int mask);
 int q4_get_pdl_mask();

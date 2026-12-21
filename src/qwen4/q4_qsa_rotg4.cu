@@ -3,6 +3,7 @@
 #include "q4_kernels.cuh"
 #include "q4_quant_dev.cuh"
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <cmath>
 
 namespace yskn_q4 {
@@ -263,6 +264,31 @@ __device__ __forceinline__ void apply_mrope64_sh(float* sh, int pt, int ph, int 
   if (d < 64) sh[d] = rot_val;
 }
 
+__global__ void k_qsa_save_prefill_evictions(Q4RotG4Layer rotg4, Q4QsaPrefillView prefill) {
+  const int t = blockIdx.x;
+  const int head = blockIdx.y;
+  const int key = prefill.pos0 + t - kQsaRing;
+  const int ring_slot = key & Q4RotG4Layer::kRingMask;
+  const int tag = key >= kQsaSinks ? rotg4.rtag[ring_slot] : 0;
+  if (head == 0 && threadIdx.x == 0) prefill.tags[t] = tag;
+  if (key < kQsaSinks || !qsa_ring_tag_matches(tag, key)) return;
+  const size_t src = (size_t(head) * kQsaRing + ring_slot) * 256 + threadIdx.x;
+  const size_t dst = (size_t(head) * prefill.rows + t) * 256 + threadIdx.x;
+  prefill.k[dst] = rotg4.kring[src];
+  prefill.v[dst] = rotg4.vring[src];
+}
+
+__device__ __forceinline__ int qsa_saved_slot(Q4QsaPrefillView prefill, int pos, int key) {
+  if (!prefill.tags) return -1;
+  const int slot = qsa_eviction_slot(prefill.pos0, prefill.pos0 + prefill.rows, pos, key);
+  return slot >= 0 && qsa_ring_tag_matches(q4_ldca_i32(prefill.tags + slot), key) ? slot : -1;
+}
+
+__device__ __forceinline__ uint4 qsa_load_saved(
+    const uint16_t* src, Q4QsaPrefillView prefill, int slot, int head, int lane) {
+  return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (size_t(head) * prefill.rows + slot) * 256) + lane);
+}
+
 template <bool UsePDL>
 __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
     const float* qkv_idx,
@@ -275,7 +301,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
     float* __restrict__ tail_k, int32_t* __restrict__ tail_pos0, int32_t* __restrict__ tail_len,
     float* __restrict__ tail_k_snap8, int32_t* __restrict__ tail_meta_snap8,
     const int32_t* d_mrope_pos3, int rope_delta,
-    const float* idx_split_opt = nullptr) {
+    const float* idx_split_opt, Q4QsaPrefillView prefill) {
   __shared__ float sh[256];
   __shared__ float sm[8];
   const int blk = blockIdx.x;
@@ -344,17 +370,19 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
       if (pos < Q4RotG4Layer::kSinks) {
         rotg4.ksink[(size_t(kh) * Q4RotG4Layer::kSinks + pos) * 256 + d] = kbf;
       }
-#if defined(YSKN_HIP_RDNA4)
+      // Only the last writer of each ring slot installs its KV. Earlier rows
+      // save their BF16 value at the slot for the write that will evict it.
       if (t + Q4RotG4Layer::kRing >= T) {
         const int rslot = pos & Q4RotG4Layer::kRingMask;
         rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = kbf;
         if (kh == 0 && d == 0) rotg4.rtag[rslot] = pos + 1;
+      } else if (prefill.tags) {
+        const int slot = t + kQsaRing;
+        if (pos >= kQsaSinks) {
+          prefill.k[(size_t(kh) * T + slot) * 256 + d] = kbf;
+        }
+        if (kh == 0 && d == 0) prefill.tags[slot] = pos + 1;
       }
-#else
-      const int rslot = pos & Q4RotG4Layer::kRingMask;
-      rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = kbf;
-      if (kh == 0 && d == 0) rotg4.rtag[rslot] = pos + 1;
-#endif
       rotg4_encode_256(kr,
                        rotg4.kp + (size_t(kh) * max_ctx + pos) * 128,
                        rotg4.ks + (size_t(kh) * max_ctx + pos));
@@ -372,15 +400,13 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
       if (pos < Q4RotG4Layer::kSinks) {
         rotg4.vsink[(size_t(vh) * Q4RotG4Layer::kSinks + pos) * 256 + d] = vbf;
       }
-#if defined(YSKN_HIP_RDNA4)
       if (t + Q4RotG4Layer::kRing >= T) {
         const int rslot = pos & Q4RotG4Layer::kRingMask;
         rotg4.vring[(size_t(vh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = vbf;
+      } else if (prefill.tags && pos >= kQsaSinks) {
+        const int slot = t + kQsaRing;
+        prefill.v[(size_t(vh) * T + slot) * 256 + d] = vbf;
       }
-#else
-      const int rslot = pos & Q4RotG4Layer::kRingMask;
-      rotg4.vring[(size_t(vh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = vbf;
-#endif
       rotg4_encode_256(vr,
                        rotg4.vp + (size_t(vh) * max_ctx + pos) * 128,
                        rotg4.vs + (size_t(vh) * max_ctx + pos));
@@ -709,7 +735,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_idx_score_pdl(
   __syncthreads();
   if (g >= G_cap) return;
   const int q_count = q4_ldca_i32(d_pos0) + t_off + t + 1;
-  const int complete_g = q_count >> 2;
+  const int complete_g = qsa_complete_groups(q_count - 1);
   if (g >= complete_g) {
     if (lane == 0) scores[size_t(t) * G_cap + g] = -1e30f;
     return;
@@ -737,7 +763,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_idx_score_pdl(
   if (g >= G_cap) return;
   if constexpr (UsePDL) q4_pdl_wait();
   const int q_count = q4_ldca_i32(d_pos0) + t_off + t + 1;
-  const int complete_g = q_count >> 2;
+  const int complete_g = qsa_complete_groups(q_count - 1);
   if (g >= complete_g) {
     if (lane == 0) scores[size_t(t) * G_cap + g] = -1e30f;
     if constexpr (UsePDL) q4_pdl_trigger();
@@ -871,7 +897,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_idx_score_wmma(
     const int gg  = g0 + warp * 16 + (idx >> 4);
     const int gt  = t0 + (idx & 15);
     if (gt < T && gg < G_cap) {
-      const int complete_g = (pos0 + gt + 1) >> 2;
+      const int complete_g = qsa_complete_groups(pos0 + gt);
       scores[size_t(gt) * G_cap + gg] = (gg < complete_g) ? (tot[j] * 0.08838834764831845f) : -1e30f;
     }
   }
@@ -918,7 +944,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
   const uint32_t lower_mask = (1u << lane) - 1u;
 
   const int q_count = q4_ldca_i32(d_pos0) + t_off + t + 1;
-  const int complete_g = q_count >> 2;
+  const int complete_g = qsa_complete_groups(q_count - 1);
   const float* sc = scores + size_t(t) * G_cap;
   int32_t* out = sel_idx + size_t(t) * 2051;
 
@@ -1312,8 +1338,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
     }
   }
   if (tid < 3) {
-    const int p = complete_g * 4 + tid;
-    out[2048 + tid] = (p < q_count) ? p : -1;
+    out[2048 + tid] = qsa_tail_key(q_count - 1, tid);
   }
 #else
   __shared__ uint32_t hist[256];
@@ -1324,7 +1349,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
   const int tid = threadIdx.x;
   if constexpr (UsePDL) q4_pdl_wait();
   const int q_count = q4_ldca_i32(d_pos0) + t_off + t + 1;
-  const int complete_g = q_count >> 2;
+  const int complete_g = qsa_complete_groups(q_count - 1);
   const float* sc = scores + size_t(t) * G_cap;
   int32_t* out = sel_idx + size_t(t) * 2051;
 
@@ -1428,8 +1453,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
     __syncthreads();
   }
   if (tid < 3) {
-    const int p = complete_g * 4 + tid;
-    out[2048 + tid] = (p < q_count) ? p : -1;
+    out[2048 + tid] = qsa_tail_key(q_count - 1, tid);
   }
   if constexpr (UsePDL) q4_pdl_trigger();
 #endif
@@ -1444,7 +1468,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
     Q4RotG4Layer rotg4, const int32_t* sel_idx,
     const int32_t* d_pos0, int max_ctx, int n_splits,
     float* __restrict__ part_m, float* __restrict__ part_l, float* __restrict__ part_o,
-    Q4QsaRingSnapshot ring_snapshot) {
+    Q4QsaRingSnapshot ring_snapshot, Q4QsaPrefillView prefill) {
   __shared__ __align__(16) uint4 s_k[8][32];  // 8 KV tokens x 256 bf16 (32 uint4s = 4 KiB)
   __shared__ __align__(16) uint4 s_v[8][32];  // 8 KV tokens x 256 bf16 (32 uint4s = 4 KiB)
   __shared__ int32_t s_valid[8];
@@ -1462,8 +1486,9 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
   const int pos = pos0 + t;
   const int T = gridDim.z;
   // A captured sparse-capable block can still contain dense rows.
-  const int32_t* sel_t = (sel_idx && q4_qsa_is_sparse(pos)) ? sel_idx + size_t(t) * 2051 : nullptr;
-  const int n_kv = sel_t ? 2051 : (pos + 1);
+  const bool sparse = sel_idx && q4_qsa_is_sparse(pos);
+  const int32_t* sel_t = sparse ? sel_idx + size_t(t) * kQsaSelectedKeys : nullptr;
+  const int n_kv = sparse ? kQsaSelectedKeys : (pos + 1);
   const int chunk = (n_kv + n_splits - 1) / n_splits;
   const int j0 = sp * chunk;
   const int j1 = min(n_kv, j0 + chunk);
@@ -1503,6 +1528,9 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
           const int offset = (row * 2 + kvh) * 256;
           kv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(ring_snapshot.keys + offset) + lane);
           vv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(ring_snapshot.values + offset) + lane);
+        } else if (const int saved = qsa_saved_slot(prefill, pos, kp); saved >= 0) {
+          kv_u4 = qsa_load_saved(prefill.k, prefill, saved, kvh, lane);
+          vv_u4 = qsa_load_saved(prefill.v, prefill, saved, kvh, lane);
         } else if (int(q4_ldca_u32(reinterpret_cast<const uint32_t*>(rotg4.rtag + rslot))) == kp + 1) {
           kv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.kring + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
           vv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.vring + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
@@ -1761,7 +1789,7 @@ __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv(
 // 1-Pass RotG4 KV Pre-Decode directly into contiguous [2, n_ctx, 256] OCP FP8 E4M3FN + [2, n_ctx] FP32 scales
 // Halves KV scratch footprint & memory traffic (260 B/tok vs 512 B/tok) and feeds 2x-rate FP8 WMMA sparse attention.
 __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv_fp8_hip(
-    Q4RotG4Layer rotg4, int max_ctx, int n_ctx,
+    Q4RotG4Layer rotg4, int max_ctx, int n_ctx, int kv_stride, Q4QsaPrefillView prefill,
     uint8_t* __restrict__ k_fp8, float* __restrict__ k_sc,
     uint8_t* __restrict__ v_fp8, float* __restrict__ v_sc,
     const uint32_t* __restrict__ used_mask) {
@@ -1773,11 +1801,18 @@ __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv_fp8_hip(
 
   const int kvh = static_cast<int>(blockIdx.x);
   const int kp  = static_cast<int>(blockIdx.y) * 4 + warp;
-  if (kp >= n_ctx) return;
-  if (used_mask && !((used_mask[kp >> 5] >> (kp & 31)) & 1u)) return;
+  if (kp >= kv_stride) return;
 
   float kf[8], vf[8];
-  if (kp < Q4RotG4Layer::kSinks) {
+  if (kp >= n_ctx) {
+    const int slot = kp - n_ctx;
+    const int key = prefill.pos0 + slot - kQsaRing;
+    if (key < kQsaSinks || !qsa_ring_tag_matches(q4_ldca_i32(prefill.tags + slot), key)) return;
+    qsa_bf16x8_to_f32x8_hip(qsa_load_saved(prefill.k, prefill, slot, kvh, lane), kf);
+    qsa_bf16x8_to_f32x8_hip(qsa_load_saved(prefill.v, prefill, slot, kvh, lane), vf);
+  } else if (used_mask && !((used_mask[kp >> 5] >> (kp & 31)) & 1u)) {
+    return;
+  } else if (kp < Q4RotG4Layer::kSinks) {
     const size_t sidx = (size_t(kvh) * Q4RotG4Layer::kSinks + kp) * 256;
     qsa_bf16x8_to_f32x8_hip(q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.ksink + sidx) + lane), kf);
     qsa_bf16x8_to_f32x8_hip(q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.vsink + sidx) + lane), vf);
@@ -1796,7 +1831,7 @@ __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv_fp8_hip(
   float ksc_val = 0.0f, vsc_val = 0.0f;
   const uint2 k_u2 = qsa_quant8_fp8_warp_hip(kf, ksc_val);
   const uint2 v_u2 = qsa_quant8_fp8_warp_hip(vf, vsc_val);
-  const size_t tok_idx = size_t(kvh) * n_ctx + kp;
+  const size_t tok_idx = size_t(kvh) * kv_stride + kp;
   reinterpret_cast<uint2*>(k_fp8 + tok_idx * 256)[lane] = k_u2;
   reinterpret_cast<uint2*>(v_fp8 + tok_idx * 256)[lane] = v_u2;
   if (lane == 0) {
@@ -1813,9 +1848,8 @@ __global__ void __launch_bounds__(256, 3) k_qsa_attn_prefill_fp8_hip(
     const uint8_t* __restrict__ k_fp8, const float* __restrict__ k_sc,
     const uint8_t* __restrict__ v_fp8, const float* __restrict__ v_sc,
     const int32_t* __restrict__ sel_idx, const int32_t* __restrict__ d_pos0,
-    int kv_stride, bool inv_fwht_out,
+    int n_ctx, int kv_stride, Q4QsaPrefillView prefill, int row_offset, bool inv_fwht_out,
     float* __restrict__ out4096, __half* __restrict__ out4096_h) {
-  (void)d_pos0;
   __shared__ __align__(16) union {
     uint32_t k[64][66];         // 64 KV x 256 fp8 (+2 u32 pad -> 8B-aligned, 0 bank conflicts on uint2, 16,896 B)
     float    scores[2][8][65];  // 2 k-halves x 8 Q heads x 65 f32 (4,160 B)
@@ -1834,16 +1868,22 @@ __global__ void __launch_bounds__(256, 3) k_qsa_attn_prefill_fp8_hip(
   __shared__ float   s_psc[8];                    //    32 B
 
   const int kvh  = static_cast<int>(blockIdx.x);  // 0..1
-  const int t    = static_cast<int>(blockIdx.y);  // 0..T-1
+  const int t    = row_offset + static_cast<int>(blockIdx.y);
   const int tid  = threadIdx.x;
   const int warp = tid >> 5;   // 0..7
   const int lane = tid & 31;   // 0..31
   const int r    = lane & 15;  // 0..15 (WMMA A row / B col / D col)
   const int h    = lane >> 4;  // 0..1  (WMMA k-half / D row-half)
 
-  constexpr int n_kv = 2051;
+  constexpr int n_kv = kQsaSelectedKeys;
+  const int pos = q4_ldca_i32(d_pos0) + t;
   const size_t kv_base = size_t(kvh) * kv_stride;
-  const int32_t* sel_t = sel_idx + size_t(t) * 2051;
+  const int32_t* sel_t = sel_idx + size_t(t) * n_kv;
+  const auto kv_index = [&](int j) {
+    const int key = q4_ldca_i32(sel_t + j);
+    const int saved = qsa_saved_slot(prefill, pos, key);
+    return saved >= 0 ? n_ctx + saved : key;
+  };
 
   if (tid < 8) {
     s_m[tid]     = -1e30f;
@@ -1852,7 +1892,7 @@ __global__ void __launch_bounds__(256, 3) k_qsa_attn_prefill_fp8_hip(
     s_psc[tid]   = 0.0f;
   }
   if (tid < 64) {
-    const int kp = q4_ldca_i32(sel_t + tid);
+    const int kp = kv_index(tid);
     s_kp[0][tid]  = kp;
     s_ksc[0][tid] = (kp >= 0) ? q4_ldca_f32(k_sc + kv_base + kp) : 0.0f;
   }
@@ -1904,7 +1944,7 @@ __global__ void __launch_bounds__(256, 3) k_qsa_attn_prefill_fp8_hip(
     }
     if (has_next && tid < 64) {
       const int jn = j_base + 64 + tid;
-      const int kpn = (jn < n_kv) ? q4_ldca_i32(sel_t + jn) : -1;
+      const int kpn = (jn < n_kv) ? kv_index(jn) : -1;
       s_kp[nxt][tid]  = kpn;
       s_ksc[nxt][tid] = (kpn >= 0) ? q4_ldca_f32(k_sc + kv_base + kpn) : 0.0f;
     }
@@ -2095,7 +2135,7 @@ template <bool UsePreDec>
 __global__ void __launch_bounds__(256, 2) k_qsa_attn_prefill_tc(
     const float* __restrict__ q, const float* __restrict__ gate,
     const uint16_t* __restrict__ k_bf16, const uint16_t* __restrict__ v_bf16,
-    Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx,
+    Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx, Q4QsaPrefillView prefill,
     const int32_t* __restrict__ d_pos0, int kv_stride, bool inv_fwht_out,
     float* __restrict__ out4096, __half* __restrict__ out4096_h) {
   __shared__ __align__(16) union {
@@ -2123,9 +2163,10 @@ __global__ void __launch_bounds__(256, 2) k_qsa_attn_prefill_tc(
   [[maybe_unused]] const float r_lut_m4 = UsePreDec ? 0.0f : R4_M4[r];
 
   const int pos = q4_ldca_i32(d_pos0) + t;
-  const int n_kv = sel_idx ? 2051 : (pos + 1);
+  const bool sparse = sel_idx && q4_qsa_is_sparse(pos);
+  const int n_kv = sparse ? kQsaSelectedKeys : (pos + 1);
   const size_t kv_base = size_t(kvh) * kv_stride;
-  const int32_t* sel_t = sel_idx ? (sel_idx + size_t(t) * 2051) : nullptr;
+  const int32_t* sel_t = sparse ? (sel_idx + size_t(t) * kQsaSelectedKeys) : nullptr;
 
   if (tid < 8) {
     s_m[tid] = -1e30f;
@@ -2153,6 +2194,11 @@ __global__ void __launch_bounds__(256, 2) k_qsa_attn_prefill_tc(
   for (int dt = 0; dt < 2; ++dt) accO[dt] = yskn_hip::wmma_f_zero();
 
   auto fetch_kv_u4 = [&](int kp, bool is_v) -> uint4 {
+    const int saved = qsa_saved_slot(prefill, pos, kp);
+    if (saved >= 0) {
+      return qsa_bf16x8_to_f16x8_hip(
+          qsa_load_saved(is_v ? prefill.v : prefill.k, prefill, saved, kvh, lane));
+    }
     if constexpr (UsePreDec) {
       const uint16_t* src = is_v ? v_bf16 : k_bf16;
       return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (kv_base + kp) * 256) + lane);
@@ -2603,7 +2649,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_attn_prefill_dense2_hip(
 __global__ void __launch_bounds__(128, 4) k_qsa_attn_prefill_tc(
     const float* __restrict__ q, const float* __restrict__ gate,
     const uint16_t* __restrict__ k_bf16, const uint16_t* __restrict__ v_bf16,
-    Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx,
+    Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx, Q4QsaPrefillView prefill,
     const int32_t* __restrict__ d_pos0, int kv_stride, bool inv_fwht_out,
     float* __restrict__ out4096, __half* __restrict__ out4096_h) {
 #if Q4_HAS_SM80
@@ -2660,9 +2706,10 @@ __global__ void __launch_bounds__(128, 4) k_qsa_attn_prefill_tc(
   __syncthreads();
 
   const int pos = q4_ldca_i32(d_pos0) + t;
-  const int n_kv = sel_idx ? 2051 : (pos + 1);
+  const bool sparse = sel_idx && q4_qsa_is_sparse(pos);
+  const int n_kv = sparse ? kQsaSelectedKeys : (pos + 1);
   const size_t kv_base = size_t(kvh) * kv_stride;
-  const int32_t* sel_t = sel_idx ? (sel_idx + size_t(t) * 2051) : nullptr;
+  const int32_t* sel_t = sparse ? (sel_idx + size_t(t) * kQsaSelectedKeys) : nullptr;
 
   // Each warp owns 64 output dims (4 tiles of 16 dims) across all 8 Q heads!
   float accO[4][4];
@@ -2670,6 +2717,10 @@ __global__ void __launch_bounds__(128, 4) k_qsa_attn_prefill_tc(
   for (int dt = 0; dt < 4; ++dt) accO[dt][0] = accO[dt][1] = accO[dt][2] = accO[dt][3] = 0.0f;
 
   auto fetch_kv_u4 = [&](int kp, bool is_v) -> uint4 {
+    const int saved = qsa_saved_slot(prefill, pos, kp);
+    if (saved >= 0) {
+      return qsa_load_saved(is_v ? prefill.v : prefill.k, prefill, saved, kvh, lane);
+    }
     if constexpr (UsePreDec) {
       const uint16_t* src = is_v ? v_bf16 : k_bf16;
       return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (kv_base + kp) * 256) + lane);
@@ -2864,7 +2915,7 @@ template <bool UsePreDec>
 __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_wmma(
     const float* __restrict__ q, const float* __restrict__ gate,
     const uint16_t* __restrict__ k_bf16, const uint16_t* __restrict__ v_bf16,
-    Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx,
+    Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx, Q4QsaPrefillView prefill,
     const int32_t* __restrict__ d_pos0, int kv_stride, bool inv_fwht_out,
     float* __restrict__ out4096, __half* __restrict__ out4096_h) {
 #if !Q4_HAS_SM80
@@ -2928,9 +2979,10 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_wmma(
   __syncthreads();
 
   const int pos = q4_ldca_i32(d_pos0) + t;
-  const int n_kv = sel_idx ? 2051 : (pos + 1);
+  const bool sparse = sel_idx && q4_qsa_is_sparse(pos);
+  const int n_kv = sparse ? kQsaSelectedKeys : (pos + 1);
   const size_t kv_base = size_t(kvh) * kv_stride;
-  const int32_t* sel_t = sel_idx ? (sel_idx + size_t(t) * 2051) : nullptr;
+  const int32_t* sel_t = sparse ? (sel_idx + size_t(t) * kQsaSelectedKeys) : nullptr;
 
   // Per-lane FP32 output accumulator: 4 dim tiles x 4 elements/lane = 16 regs (100% WMMA-layout portable!)
   float o_acc[4][4];
@@ -2938,6 +2990,10 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_wmma(
   for (int dt = 0; dt < 4; ++dt) o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
 
   auto fetch_kv_u4 = [&](int kp, bool is_v) -> uint4 {
+    const int saved = qsa_saved_slot(prefill, pos, kp);
+    if (saved >= 0) {
+      return qsa_load_saved(is_v ? prefill.v : prefill.k, prefill, saved, kvh, lane);
+    }
     if constexpr (UsePreDec) {
       const uint16_t* src = is_v ? v_bf16 : k_bf16;
       return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (kv_base + kp) * 256) + lane);
@@ -3150,21 +3206,24 @@ void launch_q4_qsa_prep(
     cudaStream_t s,
     float* idx_tail_k_snap8, int32_t* idx_tail_meta_snap8,
     const int32_t* d_mrope_pos3, int rope_delta,
-    const float* idx_split_opt) {
+    const float* idx_split_opt, Q4QsaPrefillView prefill) {
+  if (prefill.tags) {
+    k_qsa_save_prefill_evictions<<<dim3(std::min(T, kQsaRing), 2), 256, 0, s>>>(rotg4, prefill);
+  }
   if (T == 1 && !d_mrope_pos3 && q4_pdl_enabled(4)) {
     q4_launch_pdl<4>(dim3(25, 1), dim3(256), 0, s, k_qsa_prep_fused_pdl<true>,
                      qkv_idx, q_norm_1p, k_norm_1p, iq_norm_1p, ik_norm_1p,
                      d_pos0, 1, max_ctx, rope_theta, eps,
                      q_out, gate_out, iq_out, k_bf16, v_bf16, rotg4,
                      idx_kp_fp8, idx_kp_sc, idx_tail_k, idx_tail_pos0, idx_tail_len,
-                     nullptr, nullptr, nullptr, rope_delta, idx_split_opt);
+                     nullptr, nullptr, nullptr, rope_delta, idx_split_opt, prefill);
   } else {
     k_qsa_prep_fused_pdl<false><<<dim3(25, T), 256, 0, s>>>(
         qkv_idx, q_norm_1p, k_norm_1p, iq_norm_1p, ik_norm_1p,
         d_pos0, T, max_ctx, rope_theta, eps,
         q_out, gate_out, iq_out, k_bf16, v_bf16, rotg4,
         idx_kp_fp8, idx_kp_sc, idx_tail_k, idx_tail_pos0, idx_tail_len,
-        idx_tail_k_snap8, idx_tail_meta_snap8, d_mrope_pos3, rope_delta, idx_split_opt);
+        idx_tail_k_snap8, idx_tail_meta_snap8, d_mrope_pos3, rope_delta, idx_split_opt, prefill);
 #if defined(YSKN_HIP_RDNA4)
     if (T >= 16 && !idx_tail_k_snap8) {
       k_qsa_prep_idx_tail_commit_hip<<<1, 128, 0, s>>>(
@@ -3293,46 +3352,60 @@ void launch_q4_qsa_attn(
     float* part_m, float* part_l, float* part_o,
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch, uint16_t* v_dec_scratch, int host_ctx_len,
-    uint32_t* used_mask_scratch, bool force_split, Q4QsaRingSnapshot ring_snapshot) {
-  if (!force_split && T >= 16 && q4_runtime_has_sm80(k_qsa_attn_prefill_tc<false>)) {
+    uint32_t* used_mask_scratch, bool force_split,
+    Q4QsaRingSnapshot ring_snapshot, Q4QsaPrefillView prefill) {
+  const bool use_tiled = !force_split && T >= 16;
+  if (use_tiled && q4_runtime_has_sm80(k_qsa_attn_prefill_tc<false>)) {
     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
 #if defined(YSKN_HIP_RDNA4)
       if (d_sel_idx && q4_rdna4_fp8_enabled()) {
+        const int dense_rows = prefill.rows ? qsa_dense_rows(prefill.pos0, T) : 0;
+        if (dense_rows > 0) {
+          k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
+              rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
+          k_qsa_attn_prefill_tc<true><<<dim3(2, dense_rows), 256, 0, s>>>(
+              q, gate, k_dec_scratch, v_dec_scratch, rotg4, nullptr, prefill, d_pos0,
+              host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
+        }
+        if (dense_rows == T) return;
         const uint32_t* umask = nullptr;
         if (used_mask_scratch) {
           const int n_words = (host_ctx_len + 31) >> 5;
           cudaMemsetAsync(used_mask_scratch, 0, size_t(n_words) * sizeof(uint32_t), s);
-          const int total_sel = T * 2051;
+          const int total_sel = (T - dense_rows) * kQsaSelectedKeys;
           k_qsa_mark_used_kv<<<(total_sel + 255) / 256, 256, 0, s>>>(
-              d_sel_idx, total_sel, host_ctx_len, used_mask_scratch);
+              d_sel_idx + size_t(dense_rows) * kQsaSelectedKeys, total_sel, host_ctx_len, used_mask_scratch);
           umask = used_mask_scratch;
         }
-        const size_t fp8_bytes = size_t(2) * host_ctx_len * 256;
+        // Packed FP8 and its scales fit both the base keys and saved BF16
+        // overrides within the two-byte-per-element predecode allocation.
+        const int kv_stride = host_ctx_len + (prefill.tags ? prefill.rows : 0);
+        const size_t fp8_bytes = size_t(2) * kv_stride * 256;
         uint8_t* k_fp8 = reinterpret_cast<uint8_t*>(k_dec_scratch);
         float*   k_sc  = reinterpret_cast<float*>(k_fp8 + fp8_bytes);
         uint8_t* v_fp8 = reinterpret_cast<uint8_t*>(v_dec_scratch);
         float*   v_sc  = reinterpret_cast<float*>(v_fp8 + fp8_bytes);
-        k_qsa_rotg4_decode_all_kv_fp8_hip<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
-            rotg4, max_ctx, host_ctx_len, k_fp8, k_sc, v_fp8, v_sc, umask);
-        k_qsa_attn_prefill_fp8_hip<<<dim3(2, T), 256, 0, s>>>(
+        k_qsa_rotg4_decode_all_kv_fp8_hip<<<dim3(2, (kv_stride + 3) / 4), 128, 0, s>>>(
+            rotg4, max_ctx, host_ctx_len, kv_stride, prefill, k_fp8, k_sc, v_fp8, v_sc, umask);
+        k_qsa_attn_prefill_fp8_hip<<<dim3(2, T - dense_rows), 256, 0, s>>>(
             q, gate, k_fp8, k_sc, v_fp8, v_sc, d_sel_idx, d_pos0,
-            host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
+            host_ctx_len, kv_stride, prefill, dense_rows, /*inv_fwht_out=*/true, out4096, out4096_h);
       } else {
         k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
             rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch, nullptr);
-        if (!d_sel_idx && T >= 2) {
+        if (!d_sel_idx && !prefill.tags && T >= 2) {
           k_qsa_attn_prefill_dense2_hip<<<dim3(2, (T + 1) / 2), 256, 0, s>>>(
               q, gate, k_dec_scratch, v_dec_scratch, d_pos0, T,
               host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
         } else {
           k_qsa_attn_prefill_tc<true><<<dim3(2, T), 256, 0, s>>>(
-              q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, d_pos0,
+              q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, prefill, d_pos0,
               host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
         }
       }
     } else {
       k_qsa_attn_prefill_tc<false><<<dim3(2, T), 256, 0, s>>>(
-          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0,
+          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, prefill, d_pos0,
           max_ctx, rotg4.enabled, out4096, out4096_h);
     }
 #else
@@ -3340,39 +3413,41 @@ void launch_q4_qsa_attn(
       k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
           rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
       k_qsa_attn_prefill_tc<true><<<dim3(2, T), 128, 0, s>>>(
-          q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, d_pos0,
+          q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, prefill, d_pos0,
           host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
     } else {
       k_qsa_attn_prefill_tc<false><<<dim3(2, T), 128, 0, s>>>(
-          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0,
+          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, prefill, d_pos0,
           max_ctx, rotg4.enabled, out4096, out4096_h);
     }
 #endif
     return;
   }
-  if (!force_split && T >= 16 && q4_runtime_use_wmma(k_qsa_attn_prefill_wmma<false>)) {
+  if (use_tiled && q4_runtime_use_wmma(k_qsa_attn_prefill_wmma<false>)) {
     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
       k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
           rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
       k_qsa_attn_prefill_wmma<true><<<dim3(2, T), 128, 0, s>>>(
-          q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, d_pos0,
+          q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, prefill, d_pos0,
           host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
     } else {
       k_qsa_attn_prefill_wmma<false><<<dim3(2, T), 128, 0, s>>>(
-          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0,
+          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, prefill, d_pos0,
           max_ctx, rotg4.enabled, out4096, out4096_h);
     }
     return;
   }
-  const int n_splits = (T <= 8 || force_split) ? QSA_SPLITS_DECODE : QSA_SPLITS_PREFILL;
+  const int n_splits = (force_split || T <= 8) ? QSA_SPLITS_DECODE : QSA_SPLITS_PREFILL;
   if (T <= 8 && q4_pdl_enabled(4)) {
     q4_launch_pdl<4>(dim3(2, n_splits, T), dim3(256), 0, s, k_qsa_attn_gqa8_split_pdl<true>,
-                     q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits, part_m, part_l, part_o, ring_snapshot);
+                     q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits,
+                     part_m, part_l, part_o, ring_snapshot, prefill);
     q4_launch_pdl<4>(dim3(16, T), dim3(256), 0, s, k_qsa_attn_combine_pdl<true>,
                      part_m, part_l, part_o, gate, rotg4.enabled, n_splits, out4096, out4096_h);
   } else {
     k_qsa_attn_gqa8_split_pdl<false><<<dim3(2, n_splits, T), 256, 0, s>>>(
-        q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits, part_m, part_l, part_o, ring_snapshot);
+        q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits,
+        part_m, part_l, part_o, ring_snapshot, prefill);
     k_qsa_attn_combine_pdl<false><<<dim3(16, T), 256, 0, s>>>(
         part_m, part_l, part_o, gate, rotg4.enabled, n_splits, out4096, out4096_h);
   }
