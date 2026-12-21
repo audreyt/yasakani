@@ -207,6 +207,7 @@ set(Q4_VK_ENGINE_SHADERS "")
 include("${Q4_VK_ROOT}/cmake/mod_linear_moe.cmake")
 include("${Q4_VK_ROOT}/cmake/mod_attn_gdn_hc.cmake")
 include("${Q4_VK_ROOT}/cmake/mod_dflash_loop_steer.cmake")
+include("${Q4_VK_ROOT}/cmake/mod_vision.cmake")
 include("${Q4_VK_ROOT}/cmake/mod_engine_abi.cmake")
 
 if(Q4_VK_ENGINE_SHADERS)

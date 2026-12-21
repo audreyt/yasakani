@@ -13,6 +13,7 @@
 #include "../qwen4/q4_state_blob.hpp"
 #include "../qwen4/q4_vision.hpp"
 #include "q4_vk_types.hpp"
+#include "q4_vk_vision.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -75,6 +76,7 @@ struct Q4VkStateSnapshot {
   const EngineQwen4Vk* owner = nullptr;
   int pos = 0;
   int rope_delta = 0;
+  bool has_multimodal = false;
   uint64_t kv_prefix_hash = 0;
   int32_t ple_ctx2[2] = {kPleEosDefault, kPleEosDefault};
   int32_t last_tok_out = 0;
@@ -145,6 +147,18 @@ class EngineQwen4Vk {
   void set_suppress(const int32_t* ids, int n);
   const std::vector<int32_t>& suppress_ids() const noexcept { return suppress_ids_; }
   bool suppress_active() const noexcept { return suppress_active_; }
+
+  // Native Vulkan Vision Tower (on-demand YQV4 sidecar load/unload, 0 B VRAM when unloaded)
+  void load_vision(const std::string& yskn_path);
+  void unload_vision();
+  bool has_vision() const noexcept { return vision_ && vision_->is_loaded(); }
+  size_t vision_vram_bytes() const noexcept {
+    return (vision_ && vision_->is_loaded()) ? vision_->vram_bytes() : 0u;
+  }
+  int encode_image_patches(const float* patches_f32, int grid_t, int grid_h, int grid_w,
+                           uint16_t* out_embeds_bf16, int max_out_toks);
+  int encode_rgb_u8(const uint8_t* rgb_u8, int n_frames, int height_px, int width_px,
+                    uint16_t* out_embeds_bf16, int max_out_toks);
 
   // Multimodal prefill (text-only or pre-encoded BF16 embeds with 3D Interleaved mRoPE)
   int32_t prefill_multimodal(const std::vector<int32_t>& ids,
@@ -280,10 +294,11 @@ class EngineQwen4Vk {
   int32_t ple_ctx2_h_[2] = {kPleEosDefault, kPleEosDefault};
   size_t host_ple_bytes_ = 0;
 
-  // Optional Module 3 subsystems
+  // Optional Module 3 & Vision subsystems
   std::unique_ptr<Q4VkDFlash2> dflash_;
   std::unique_ptr<Q4VkSteerEngine> steer_;
   std::unique_ptr<Q4VkLoopEngine> loop_;
+  std::unique_ptr<Q4VkVisionEngine> vision_;
 
   // Geometry & runtime state
   int H_ = kH;
@@ -293,6 +308,7 @@ class EngineQwen4Vk {
   int max_ctx_ = 32768;
   int pos_ = 0;
   int rope_delta_ = 0;
+  bool has_multimodal_ = false;
   int n_gdn_base_ = 30;
   int n_qsa_base_ = 10;
   int n_gdn_total_ = 30;

@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Vision K0a: Patchify uint8 RGB frames -> normalized BF16 patches [S, 1536]
+// in Qwen4 (t, bh, bw, my, mx, C=3, tp=2, py=16, px=16) layout.
+// Matches `k_patchify_u8` (src/qwen4/q4_vision.cu:237-257) bit-for-bit.
+// Grid: (S, 1, 1), Local: 256. Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InRgb      { uint rgb_u32[]; };
+layout(std430, binding = 1) writeonly buffer OutPatches { uint out_bf16[]; };
+
+layout(push_constant) uniform Push {
+  uint n_frames;
+  uint h_px;
+  uint w_px;
+  uint grid_h;
+  uint grid_w;
+} pc;
+
+uint load_u8(uint64_t byte_idx) {
+  uint word = rgb_u32[uint(byte_idx >> 2u)];
+  return (word >> ((uint(byte_idx) & 3u) * 8u)) & 0xFFu;
+}
+
+float norm_u8(uint v) {
+  float scaled = q4_mul(float(v), 1.0 / 255.0);
+  return q4_mul(q4_sub(scaled, 0.5), 2.0);
+}
+
+void main() {
+  uint s = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+
+  uint hw = pc.grid_h * pc.grid_w;
+  uint ti = s / hw;
+  uint sl = s - ti * hw;
+  uint blk = sl >> 2u;
+  uint q = sl & 3u;
+  uint mw = pc.grid_w >> 1u;
+  uint row = (blk / mw) * 2u + (q >> 1u);
+  uint col = (blk % mw) * 2u + (q & 1u);
+
+  uint dst_base = s * 768u;
+  uint64_t frame_stride = uint64_t(pc.h_px) * uint64_t(pc.w_px);
+
+  for (uint p = tid; p < 768u; p += 256u) {
+    uint e0 = p << 1u;
+    uint c = e0 >> 9u;
+    uint rem1 = e0 & 511u;
+    uint tp = rem1 >> 8u;
+    uint rem2 = rem1 & 255u;
+    uint py = rem2 >> 4u;
+    uint px0 = rem2 & 15u;
+
+    uint f = min(ti * 2u + tp, pc.n_frames - 1u);
+    uint y = row * 16u + py;
+    uint x0 = col * 16u + px0;
+
+    uint64_t pix_idx0 = uint64_t(f) * frame_stride + uint64_t(y) * uint64_t(pc.w_px) + uint64_t(x0);
+    uint64_t b0 = pix_idx0 * 3u + uint64_t(c);
+    uint64_t b1 = b0 + 3u;
+
+    float v0 = norm_u8(load_u8(b0));
+    float v1 = norm_u8(load_u8(b1));
+    out_bf16[dst_base + p] = pack_bf16x2(v0, v1);
+  }
+}

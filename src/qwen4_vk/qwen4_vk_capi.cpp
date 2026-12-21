@@ -392,30 +392,40 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
   return yskn_q4_vk::kQ4VkBuildInfo;
 }
 
-// ---- Phase A Vision Stubs (vision=0) + Full 3D MRoPE Multimodal Prefill ----
+// ---- Native Vulkan Vision Tower (vision=1) + Full 3D MRoPE Multimodal Prefill ----
 
 YSKN_Q4_API int32_t yskn_q4_load_vision(yskn_q4_engine* e, const char* vision_yskn_path) {
   clear_err();
   if (!e || !e->eng || !vision_yskn_path || !vision_yskn_path[0]) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_load_vision arguments");
   }
-  return set_err(YSKN_Q4_ERR_UNSUPPORTED, "Vision tower is not enabled in Vulkan Phase A (vision=0)");
+  try {
+    e->eng->load_vision(vision_yskn_path);
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
 }
 
 YSKN_Q4_API int32_t yskn_q4_unload_vision(yskn_q4_engine* e) {
   clear_err();
   if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
-  return YSKN_Q4_OK;
+  try {
+    e->eng->unload_vision();
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
 }
 
 YSKN_Q4_API int32_t yskn_q4_vision_loaded(const yskn_q4_engine* e) {
-  (void)e;
-  return 0;
+  if (!e || !e->eng) return 0;
+  return e->eng->has_vision() ? 1 : 0;
 }
 
 YSKN_Q4_API uint64_t yskn_q4_vision_vram_bytes(const yskn_q4_engine* e) {
-  (void)e;
-  return 0u;
+  if (!e || !e->eng) return 0u;
+  return static_cast<uint64_t>(e->eng->vision_vram_bytes());
 }
 
 YSKN_Q4_API int32_t yskn_q4_encode_image_patches(yskn_q4_engine* e,
@@ -427,12 +437,18 @@ YSKN_Q4_API int32_t yskn_q4_encode_image_patches(yskn_q4_engine* e,
                                                  int32_t max_out_toks,
                                                  int32_t* out_n_toks) {
   clear_err();
-  (void)out_n_toks;
   if (!e || !e->eng || !patches_f32 || !out_embeds_bf16 ||
       grid_t <= 0 || grid_h <= 0 || grid_w <= 0 || max_out_toks <= 0) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_encode_image_patches arguments");
   }
-  return set_err(YSKN_Q4_ERR_UNSUPPORTED, "Vision tower is not enabled in Vulkan Phase A (vision=0)");
+  try {
+    const int n_toks = e->eng->encode_image_patches(
+        patches_f32, grid_t, grid_h, grid_w, out_embeds_bf16, max_out_toks);
+    if (out_n_toks) *out_n_toks = n_toks;
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
 }
 
 YSKN_Q4_API int32_t yskn_q4_encode_rgb_u8(yskn_q4_engine* e,
@@ -444,12 +460,18 @@ YSKN_Q4_API int32_t yskn_q4_encode_rgb_u8(yskn_q4_engine* e,
                                           int32_t max_out_toks,
                                           int32_t* out_n_toks) {
   clear_err();
-  (void)out_n_toks;
   if (!e || !e->eng || !rgb_u8 || !out_embeds_bf16 ||
       n_frames <= 0 || height_px <= 0 || width_px <= 0 || max_out_toks <= 0) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_encode_rgb_u8 arguments");
   }
-  return set_err(YSKN_Q4_ERR_UNSUPPORTED, "Vision tower is not enabled in Vulkan Phase A (vision=0)");
+  try {
+    const int n_toks = e->eng->encode_rgb_u8(
+        rgb_u8, n_frames, height_px, width_px, out_embeds_bf16, max_out_toks);
+    if (out_n_toks) *out_n_toks = n_toks;
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
 }
 
 YSKN_Q4_API int32_t yskn_q4_prefill_multimodal(yskn_q4_engine* e,
@@ -463,7 +485,10 @@ YSKN_Q4_API int32_t yskn_q4_prefill_multimodal(yskn_q4_engine* e,
                                                int32_t n_videos,
                                                int32_t* out_next_tok) {
   clear_err();
-  if (!e || !e->eng || !ids || n_ids <= 0 || n_vis_toks < 0 || n_images < 0 || n_videos < 0) {
+  if (!e || !e->eng || !ids || n_ids <= 0 || n_vis_toks < 0 || n_images < 0 || n_videos < 0 ||
+      (n_vis_toks > 0 && !vis_embeds_bf16) ||
+      (n_images > 0 && !image_grids_thw) ||
+      (n_videos > 0 && !video_grids_thw)) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_prefill_multimodal arguments");
   }
   try {

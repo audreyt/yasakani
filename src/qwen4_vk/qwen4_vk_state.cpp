@@ -62,6 +62,7 @@ std::unique_ptr<Q4VkStateSnapshot> EngineQwen4Vk::save_state() {
   snap->owner = this;
   snap->pos = pos_;
   snap->rope_delta = rope_delta_;
+  snap->has_multimodal = has_multimodal_;
   if (static_cast<size_t>(pos_) < kv_prefix_hash_.size()) {
     snap->kv_prefix_hash = kv_prefix_hash_[static_cast<size_t>(pos_)];
   } else {
@@ -363,6 +364,7 @@ void EngineQwen4Vk::restore_state(const Q4VkStateSnapshot& snap) {
 
   pos_ = snap.pos;
   rope_delta_ = snap.rope_delta;
+  has_multimodal_ = snap.has_multimodal;
   logits_dirty_ = false;
   last_logits_slot_ = 0;
   rng_.reseed(samp_cfg_.seed);
@@ -507,7 +509,7 @@ uint64_t EngineQwen4Vk::state_save(void* host, uint64_t cap) {
   if (pos_ < 1) {
     throw yskn_q4::Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
   }
-  if (rope_delta_ != 0) {
+  if (rope_delta_ != 0 || has_multimodal_) {
     throw yskn_q4::Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
   }
   const yskn_q4::Q4StateConfig cfg = state_config();
@@ -634,6 +636,7 @@ void EngineQwen4Vk::state_restore(const void* host, uint64_t n) {
   }
 
   rope_delta_ = 0;
+  has_multimodal_ = false;
   ple_ctx2_h_[0] = hd.ple_ctx2_0;
   ple_ctx2_h_[1] = hd.ple_ctx2_1;
   if (model_.scratch.ple_ctx2.valid()) {

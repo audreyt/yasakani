@@ -221,6 +221,7 @@ EngineQwen4Vk::~EngineQwen4Vk() {
     } catch (...) {
     }
   }
+  vision_.reset();
   loop_.reset();
   steer_.reset();
   dflash_.reset();
@@ -477,9 +478,81 @@ void EngineQwen4Vk::materialize_dirty_logits() {
   logits_dirty_ = false;
 }
 
+void EngineQwen4Vk::load_vision(const std::string& yskn_path) {
+  if (yskn_path.empty()) {
+    throw std::invalid_argument("EngineQwen4Vk::load_vision: empty path");
+  }
+  auto vis = std::make_unique<Q4VkVisionEngine>(*ctx_, *ps_, *xfer_);
+  std::string err;
+  if (!vis->load(yskn_path, /*initial_max_patches=*/1280, &err)) {
+    throw std::runtime_error("EngineQwen4Vk::load_vision failed: " + err);
+  }
+  vision_ = std::move(vis);
+  std::printf("[EngineQwen4Vk] Vision Tower loaded on-demand: %s (mode=%s, %.2f GiB VRAM)\n",
+              yskn_path.c_str(), vision_->mode().c_str(),
+              static_cast<double>(vision_vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
+  std::fflush(stdout);
+}
+
+void EngineQwen4Vk::unload_vision() {
+  if (vision_) {
+    vision_->unload();
+    vision_.reset();
+  }
+}
+
+int EngineQwen4Vk::encode_image_patches(const float* patches_f32, int grid_t, int grid_h, int grid_w,
+                                        uint16_t* out_embeds_bf16, int max_out_toks) {
+  if (!has_vision()) {
+    throw std::runtime_error("Vision tower not loaded; call load_vision() first");
+  }
+  if (!patches_f32 || !out_embeds_bf16 ||
+      grid_t <= 0 || grid_h <= 0 || grid_w <= 0 ||
+      (grid_h % yskn_q4::kVisMerge) != 0 || (grid_w % yskn_q4::kVisMerge) != 0 ||
+      max_out_toks <= 0) {
+    throw std::invalid_argument(
+        "Invalid encode_image_patches arguments (grid_h and grid_w must be positive multiples of 2)");
+  }
+  int n_toks = 0;
+  std::string err;
+  if (!vision_->encode_image(*cb_, patches_f32, grid_t, grid_h, grid_w,
+                             out_embeds_bf16, max_out_toks, &n_toks, &err)) {
+    if (err.find("exceed max_out_toks") != std::string::npos || err.find("Invalid") != std::string::npos) {
+      throw std::invalid_argument("encode_image_patches failed: " + err);
+    }
+    throw std::runtime_error("encode_image_patches failed: " + err);
+  }
+  return n_toks;
+}
+
+int EngineQwen4Vk::encode_rgb_u8(const uint8_t* rgb_u8, int n_frames, int height_px, int width_px,
+                                 uint16_t* out_embeds_bf16, int max_out_toks) {
+  if (!has_vision()) {
+    throw std::runtime_error("Vision tower not loaded; call load_vision() first");
+  }
+  if (!rgb_u8 || !out_embeds_bf16 ||
+      n_frames <= 0 || height_px <= 0 || width_px <= 0 ||
+      (height_px % 32) != 0 || (width_px % 32) != 0 || max_out_toks <= 0) {
+    throw std::invalid_argument(
+        "Invalid encode_rgb_u8 arguments (height_px and width_px must be positive multiples of 32)");
+  }
+  int n_toks = 0;
+  std::string err;
+  if (!vision_->encode_rgb_u8(*cb_, rgb_u8, n_frames, height_px, width_px,
+                              out_embeds_bf16, max_out_toks, &n_toks, &err)) {
+    if (err.find("exceed max_out_toks") != std::string::npos || err.find("Invalid") != std::string::npos ||
+        err.find("requires positive") != std::string::npos || err.find("overflow") != std::string::npos) {
+      throw std::invalid_argument("encode_rgb_u8 failed: " + err);
+    }
+    throw std::runtime_error("encode_rgb_u8 failed: " + err);
+  }
+  return n_toks;
+}
+
 void EngineQwen4Vk::reset() {
   pos_ = 0;
   rope_delta_ = 0;
+  has_multimodal_ = false;
   logits_dirty_ = false;
   last_logits_slot_ = 0;
   last_tok_out_ = 0;
@@ -1175,23 +1248,62 @@ int32_t EngineQwen4Vk::prefill_multimodal(
   }
 
   std::vector<int64_t> ids64(static_cast<size_t>(N));
-  int n_placeholders = 0;
+  int n_img_placeholders = 0;
+  int n_vid_placeholders = 0;
   for (int i = 0; i < N; ++i) {
-    ids64[static_cast<size_t>(i)] = static_cast<int64_t>(ids[static_cast<size_t>(i)]);
-    if (ids64[static_cast<size_t>(i)] == yskn_q4::kVisImageTokenId ||
-        ids64[static_cast<size_t>(i)] == yskn_q4::kVisVideoTokenId) {
-      ++n_placeholders;
+    const int32_t tid = ids[static_cast<size_t>(i)];
+    const bool is_vis_tok = (tid == yskn_q4::kVisImageTokenId || tid == yskn_q4::kVisVideoTokenId);
+    if (!is_vis_tok && (tid < 0 || tid >= V_)) {
+      throw std::invalid_argument("EngineQwen4Vk::prefill_multimodal token ID out of range: " +
+                                  std::to_string(tid));
+    }
+    ids64[static_cast<size_t>(i)] = static_cast<int64_t>(tid);
+    if (ids64[static_cast<size_t>(i)] == yskn_q4::kVisImageTokenId) {
+      ++n_img_placeholders;
+    } else if (ids64[static_cast<size_t>(i)] == yskn_q4::kVisVideoTokenId) {
+      ++n_vid_placeholders;
     }
   }
+  const int n_placeholders = n_img_placeholders + n_vid_placeholders;
   if (n_placeholders != n_vis_toks) {
     throw std::invalid_argument("EngineQwen4Vk::prefill_multimodal placeholder count (" +
                                 std::to_string(n_placeholders) + ") != n_vis_toks (" +
                                 std::to_string(n_vis_toks) + ")");
   }
 
+  auto validate_grids = [](const std::vector<yskn_q4::GridTHW>& grids, const char* kind) -> int64_t {
+    int64_t total = 0;
+    for (const auto& g : grids) {
+      if (g.t <= 0 || g.h <= 0 || g.w <= 0 ||
+          (g.h % yskn_q4::kVisMerge) != 0 || (g.w % yskn_q4::kVisMerge) != 0) {
+        throw std::invalid_argument(std::string("EngineQwen4Vk::prefill_multimodal invalid ") + kind + " grid_thw");
+      }
+      const int64_t lh = static_cast<int64_t>(g.h / yskn_q4::kVisMerge);
+      const int64_t lw = static_cast<int64_t>(g.w / yskn_q4::kVisMerge);
+      if (lh > std::numeric_limits<int64_t>::max() / lw ||
+          static_cast<int64_t>(g.t) > std::numeric_limits<int64_t>::max() / (lh * lw)) {
+        throw std::invalid_argument(std::string("EngineQwen4Vk::prefill_multimodal ") + kind + " grid_thw overflow");
+      }
+      const int64_t toks = static_cast<int64_t>(g.t) * lh * lw;
+      if (toks > std::numeric_limits<int64_t>::max() - total) {
+        throw std::invalid_argument(std::string("EngineQwen4Vk::prefill_multimodal ") + kind + " total tokens overflow");
+      }
+      total += toks;
+    }
+    return total;
+  };
+  if (validate_grids(image_grids, "image") != static_cast<int64_t>(n_img_placeholders)) {
+    throw std::invalid_argument("EngineQwen4Vk::prefill_multimodal image_grids token count mismatch");
+  }
+  if (validate_grids(video_grids, "video") != static_cast<int64_t>(n_vid_placeholders)) {
+    throw std::invalid_argument("EngineQwen4Vk::prefill_multimodal video_grids token count mismatch");
+  }
+
   const yskn_q4::MRoPEPositions mrope = yskn_q4::compute_mrope_position_ids(ids64, image_grids, video_grids);
   const int base_rope = pos_ + rope_delta_;
   const int chunk_cap = std::min(model_.scratch.max_tokens, (loop_ && loop_->on()) ? loop_max_tokens_ : kTmax);
+  const int pos_end = pos_ + N;
+  const int dfl_keep_start = std::max(0, pos_end - kDFlashWin);
 
   std::unique_ptr<yskn_vk::rt::Buffer> vis_buf;
   if (n_vis_toks > 0) {
@@ -1256,8 +1368,12 @@ int32_t EngineQwen4Vk::prefill_multimodal(
     forward_tokens(T, pos_, is_last, is_last ? out_chk : nullptr, -1, false,
                    model_.scratch.mrope_pos3, vis_slice, vpos_slice, n_vis_chunk);
     if (dflash_) {
-      cb_->barrier_compute_to_compute();
-      dflash_->commit_kv(*cb_, T, pos_);
+      if (pos_ + T <= dfl_keep_start) {
+        dflash_->set_kv_pos(pos_ + T);
+      } else {
+        cb_->barrier_compute_to_compute();
+        dflash_->commit_kv(*cb_, T, pos_);
+      }
     }
     cb_->barrier_compute_to_host();
     cb_->submit_and_wait();
@@ -1274,6 +1390,7 @@ int32_t EngineQwen4Vk::prefill_multimodal(
   }
 
   rope_delta_ += static_cast<int>(mrope.mrope_position_delta);
+  has_multimodal_ = true;
 
   int32_t next_tok = 0;
   logits_dirty_ = false;

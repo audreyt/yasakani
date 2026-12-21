@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Vision K0b: Convert FP32 patches [S, 1536] -> packed BF16 [S, 1536].
+// Matches `k_f32_to_bf16` (src/qwen4/q4_vision.cu:259-265) bit-for-bit.
+// Grid: (min(ceil(n_pairs/256), 65535), 1, 1), Local: 256. Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InF32   { vec2 in_f32[]; };
+layout(std430, binding = 1) writeonly buffer OutBf16 { uint out_bf16[]; };
+
+layout(push_constant) uniform Push {
+  uint n_pairs;
+} pc;
+
+void main() {
+  uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint k = gl_GlobalInvocationID.x; k < pc.n_pairs; k += stride) {
+    vec2 v = in_f32[k];
+    out_bf16[k] = pack_bf16x2(v.x, v.y);
+  }
+}

@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Vision K4: Axial 2D RoPE (head_dim=72, 36 H + 36 W, rotate_half) + transpose
+// [S, 3456] BF16 -> Q, K, V [16, S, 72] BF16 using portable Q40 trig (`trig.glsl`).
+// Matches `k_qkv_rope_pack` (src/qwen4/q4_vision.cu:816-858) bit-for-bit.
+// Grid: (S, 16, 1), Local: 32 (threads 0..17 handle 18 pairs x 2 halves = 72 dims). Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly  buffer InQkv { uint qkv_u32[]; };
+layout(std430, binding = 1) writeonly buffer OutQ  { uint q_u32[]; };
+layout(std430, binding = 2) writeonly buffer OutK  { uint k_u32[]; };
+layout(std430, binding = 3) writeonly buffer OutV  { uint v_u32[]; };
+
+layout(push_constant) uniform Push {
+  uvec4 dims;       // x=S, y=grid_h, z=grid_w, w=0
+  vec4 inv_freq[5]; // 18 frequencies packed into 5 vec4s (80 B); total push = 96 B <= 128 B
+} pc;
+
+float get_freq(uint idx) {
+  return pc.inv_freq[idx >> 2u][idx & 3u];
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  if (tid >= 18u) return;
+
+  uint s = gl_WorkGroupID.x;
+  uint h = gl_WorkGroupID.y;
+  uint S = pc.dims.x;
+  uint grid_h = pc.dims.y;
+  uint grid_w = pc.dims.z;
+  if (s >= S) return;
+
+  uint hw = grid_h * grid_w;
+  uint sl = s % hw;
+  uint blk = sl >> 2u;
+  uint q = sl & 3u;
+  uint mw = grid_w >> 1u;
+  uint row = (blk / mw) * 2u + (q >> 1u);
+  uint col = (blk % mw) * 2u + (q & 1u);
+
+  uint d0 = tid << 1u;
+  uint d1 = d0 + 1u;
+  float ang0 = (d0 < 18u) ? (float(row) * get_freq(d0)) : (float(col) * get_freq(d0 - 18u));
+  float ang1 = (d1 < 18u) ? (float(row) * get_freq(d1)) : (float(col) * get_freq(d1 - 18u));
+
+  vec2 sc0 = yskn_sincos_reduced(ang0);  // x = sin, y = cos
+  vec2 sc1 = yskn_sincos_reduced(ang1);
+
+  uint row_u32 = s * 1728u;
+  uint q_in = row_u32 + h * 36u;
+  uint k_in = row_u32 + 576u + h * 36u;
+  uint v_in = row_u32 + 1152u + h * 36u;
+  uint dst = (h * S + s) * 36u;
+
+  vec2 q0 = unpack_bf16x2(qkv_u32[q_in + tid]);
+  vec2 q1 = unpack_bf16x2(qkv_u32[q_in + 18u + tid]);
+  q_u32[dst + tid]       = pack_bf16x2(q0.x * sc0.y - q1.x * sc0.x, q0.y * sc1.y - q1.y * sc1.x);
+  q_u32[dst + 18u + tid] = pack_bf16x2(q1.x * sc0.y + q0.x * sc0.x, q1.y * sc1.y + q0.y * sc1.x);
+
+  vec2 k0 = unpack_bf16x2(qkv_u32[k_in + tid]);
+  vec2 k1 = unpack_bf16x2(qkv_u32[k_in + 18u + tid]);
+  k_u32[dst + tid]       = pack_bf16x2(k0.x * sc0.y - k1.x * sc0.x, k0.y * sc1.y - k1.y * sc1.x);
+  k_u32[dst + 18u + tid] = pack_bf16x2(k1.x * sc0.y + k0.x * sc0.x, k1.y * sc1.y + k0.y * sc1.x);
+
+  v_u32[dst + tid]       = qkv_u32[v_in + tid];
+  v_u32[dst + 18u + tid] = qkv_u32[v_in + 18u + tid];
+}

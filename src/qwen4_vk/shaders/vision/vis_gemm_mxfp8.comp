@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Vision K3c: Tiled 64x64x32 OCP MXFP8 (E4M3 + E8M0) On-the-Fly Dequant GEMM
+// (`Y[M, N] = A_bf16[M, K] @ dequant(W_e4m3[N, K], W_e8m0[N, K/32])^T + bias`)
+// Matches `k_gemm<MODE, DT_MXFP8>` (src/qwen4/q4_vision.cu) with 5 fused epilogue modes.
+// Grid: (ceil(n_eff/64), ceil(M/64), 1), Local: 256. Static SMEM: 16,640 B <= 32,768 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InA    { uint  A_u32[]; };
+layout(std430, binding = 1) readonly  buffer InWq   { uint  W_q[]; };
+layout(std430, binding = 2) readonly  buffer InWsc  { uint  W_sc[]; };
+layout(std430, binding = 3) readonly  buffer InBias { uint  Bias_u32[]; };
+layout(std430, binding = 4)           buffer OutF32 { float OutF[]; };
+layout(std430, binding = 5) writeonly buffer OutBf  { uint  OutH_u32[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint N;
+  uint K;  // multiple of 32
+  uint lda;
+  uint ldo;
+  uint mode;
+  uint has_bias;
+} pc;
+
+shared float sa[32][65];
+shared float sb[32][65];
+
+float vis_gelu_tanh(float x) {
+  if (x <= -10.0) return 0.0;
+  if (x >= 10.0) return x;
+  float inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+  return x / (1.0 + exp(-2.0 * inner));
+}
+
+float vis_erf(float x) {
+  float ax = abs(x);
+  if (ax > 4.0) return (x >= 0.0) ? 1.0 : -1.0;
+  float t = 1.0 / (1.0 + 0.3275911 * ax);
+  float poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  float r = 1.0 - poly * exp(-ax * ax);
+  return (x >= 0.0) ? r : -r;
+}
+
+float vis_gelu_erf(float x) {
+  return 0.5 * x * (1.0 + vis_erf(x * 0.70710678118654752));
+}
+
+void write_pair(uint r, uint c, float v0, float v1, float b0, float b1) {
+  if (c >= pc.N) {
+    if (pc.mode == 3u && c < pc.ldo) {
+      OutH_u32[r * (pc.ldo >> 1u) + (c >> 1u)] = 0u;
+    }
+    return;
+  }
+  float x0 = v0 + b0;
+  float x1 = v1 + b1;
+  if (pc.mode == 0u) {
+    uint base = r * pc.ldo + c;
+    OutF[base] = x0;
+    if (c + 1u < pc.N) OutF[base + 1u] = x1;
+  } else if (pc.mode == 1u) {
+    OutH_u32[r * (pc.ldo >> 1u) + (c >> 1u)] = pack_bf16x2(x0, x1);
+  } else if (pc.mode == 2u) {
+    uint base = r * pc.ldo + c;
+    OutF[base] += x0;
+    if (c + 1u < pc.N) OutF[base + 1u] += x1;
+  } else if (pc.mode == 3u) {
+    OutH_u32[r * (pc.ldo >> 1u) + (c >> 1u)] = pack_bf16x2(vis_gelu_tanh(x0), vis_gelu_tanh(x1));
+  } else {
+    OutH_u32[r * (pc.ldo >> 1u) + (c >> 1u)] = pack_bf16x2(vis_gelu_erf(x0), vis_gelu_erf(x1));
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint tx = tid & 15u;
+  uint ty = tid >> 4u;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  uint m0 = gl_WorkGroupID.y * 64u;
+
+  float acc[4][4];
+  for (uint i = 0u; i < 4u; ++i) {
+    for (uint j = 0u; j < 4u; ++j) {
+      acc[i][j] = 0.0;
+    }
+  }
+
+  uint lda2 = pc.lda >> 1u;
+  uint k4 = pc.K >> 2u;
+  uint k_blks = pc.K >> 5u;
+
+  uint b_row = tid >> 2u;
+  uint b_k_loc = (tid & 3u) << 3u;
+  uint gn = n0 + b_row;
+  bool valid_n = (gn < pc.N);
+
+  for (uint kt = 0u; kt < k_blks; ++kt) {
+    uint k0 = kt << 5u;
+
+    for (uint it = 0u; it < 4u; ++it) {
+      uint idx = tid + it * 256u;
+      uint row = idx >> 4u;
+      uint k_loc = (idx & 15u) << 1u;
+      uint gm = m0 + row;
+      uint gk = k0 + k_loc;
+      vec2 av = (gm < pc.M && gk < pc.K) ? unpack_bf16x2(A_u32[gm * lda2 + (gk >> 1u)]) : vec2(0.0);
+      sa[k_loc][row] = av.x;
+      sa[k_loc + 1u][row] = av.y;
+    }
+
+    if (valid_n) {
+      uint sidx = gn * k_blks + kt;
+      uint eb = (W_sc[sidx >> 2u] >> ((sidx & 3u) * 8u)) & 0xFFu;
+      float sc = uintBitsToFloat(eb << 23u);
+      uint w_base = gn * k4 + ((k0 + b_k_loc) >> 2u);
+      uint q0 = W_q[w_base];
+      uint q1 = W_q[w_base + 1u];
+      sb[b_k_loc + 0u][b_row] = e4m3_to_f32(q0 & 0xFFu) * sc;
+      sb[b_k_loc + 1u][b_row] = e4m3_to_f32((q0 >>  8u) & 0xFFu) * sc;
+      sb[b_k_loc + 2u][b_row] = e4m3_to_f32((q0 >> 16u) & 0xFFu) * sc;
+      sb[b_k_loc + 3u][b_row] = e4m3_to_f32((q0 >> 24u) & 0xFFu) * sc;
+      sb[b_k_loc + 4u][b_row] = e4m3_to_f32(q1 & 0xFFu) * sc;
+      sb[b_k_loc + 5u][b_row] = e4m3_to_f32((q1 >>  8u) & 0xFFu) * sc;
+      sb[b_k_loc + 6u][b_row] = e4m3_to_f32((q1 >> 16u) & 0xFFu) * sc;
+      sb[b_k_loc + 7u][b_row] = e4m3_to_f32((q1 >> 24u) & 0xFFu) * sc;
+    } else {
+      for (uint j = 0u; j < 8u; ++j) {
+        sb[b_k_loc + j][b_row] = 0.0;
+      }
+    }
+
+    barrier();
+
+    uint r_base = ty << 2u;
+    uint c_base = tx << 2u;
+    for (uint kk = 0u; kk < 32u; ++kk) {
+      float a0 = sa[kk][r_base + 0u];
+      float a1 = sa[kk][r_base + 1u];
+      float a2 = sa[kk][r_base + 2u];
+      float a3 = sa[kk][r_base + 3u];
+      float b0 = sb[kk][c_base + 0u];
+      float b1 = sb[kk][c_base + 1u];
+      float b2 = sb[kk][c_base + 2u];
+      float b3 = sb[kk][c_base + 3u];
+
+      acc[0][0] = fma(a0, b0, acc[0][0]); acc[0][1] = fma(a0, b1, acc[0][1]);
+      acc[0][2] = fma(a0, b2, acc[0][2]); acc[0][3] = fma(a0, b3, acc[0][3]);
+      acc[1][0] = fma(a1, b0, acc[1][0]); acc[1][1] = fma(a1, b1, acc[1][1]);
+      acc[1][2] = fma(a1, b2, acc[1][2]); acc[1][3] = fma(a1, b3, acc[1][3]);
+      acc[2][0] = fma(a2, b0, acc[2][0]); acc[2][1] = fma(a2, b1, acc[2][1]);
+      acc[2][2] = fma(a2, b2, acc[2][2]); acc[2][3] = fma(a2, b3, acc[2][3]);
+      acc[3][0] = fma(a3, b0, acc[3][0]); acc[3][1] = fma(a3, b1, acc[3][1]);
+      acc[3][2] = fma(a3, b2, acc[3][2]); acc[3][3] = fma(a3, b3, acc[3][3]);
+    }
+
+    barrier();
+  }
+
+  uint c0 = n0 + (tx << 2u);
+  vec2 b_lo = (pc.has_bias != 0u && c0 < pc.N) ? unpack_bf16x2(Bias_u32[c0 >> 1u]) : vec2(0.0);
+  vec2 b_hi = (pc.has_bias != 0u && c0 + 2u < pc.N) ? unpack_bf16x2(Bias_u32[(c0 >> 1u) + 1u]) : vec2(0.0);
+
+  for (uint rr = 0u; rr < 4u; ++rr) {
+    uint r = m0 + (ty << 2u) + rr;
+    if (r >= pc.M) continue;
+    write_pair(r, c0,      acc[rr][0], acc[rr][1], b_lo.x, b_lo.y);
+    write_pair(r, c0 + 2u, acc[rr][2], acc[rr][3], b_hi.x, b_hi.y);
+  }
+}

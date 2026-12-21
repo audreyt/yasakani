@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Vision K1: Learned Position Embedding (48x48 bilinear, align_corners=True).
+// Adds interpolated BF16 pos_embed [2304, 1152] into FP32 hidden state X [S, 1152].
+// Matches `k_add_pos_embed` (src/qwen4/q4_vision.cu:270-304) bit-for-bit.
+// Grid: (S, 1, 1), Local: 288 (9 subgroups x 32, 4 channels/thread = 1152). Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 288) in;
+
+layout(std430, binding = 0)           buffer InOutX { vec4  X[]; };
+layout(std430, binding = 1) readonly  buffer InPos  { uvec2 pos_bf16[]; };
+
+layout(push_constant) uniform Push {
+  uint S;
+  uint grid_h;
+  uint grid_w;
+} pc;
+
+void main() {
+  uint s = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;  // 0..287
+  if (s >= pc.S) return;
+
+  uint hw = pc.grid_h * pc.grid_w;
+  uint sl = s % hw;
+  uint blk = sl >> 2u;
+  uint q = sl & 3u;
+  uint mw = pc.grid_w >> 1u;
+  uint row = (blk / mw) * 2u + (q >> 1u);
+  uint col = (blk % mw) * 2u + (q & 1u);
+
+  float h_idx = (pc.grid_h > 1u) ? (float(row) * 47.0 / float(pc.grid_h - 1u)) : 0.0;
+  float w_idx = (pc.grid_w > 1u) ? (float(col) * 47.0 / float(pc.grid_w - 1u)) : 0.0;
+  h_idx = clamp(h_idx, 0.0, 47.0);
+  w_idx = clamp(w_idx, 0.0, 47.0);
+
+  uint h0 = min(uint(h_idx), 47u);
+  uint w0 = min(uint(w_idx), 47u);
+  uint h1 = min(h0 + 1u, 47u);
+  uint w1 = min(w0 + 1u, 47u);
+  float dh = h_idx - float(h0);
+  float dw = w_idx - float(w0);
+
+  float w00 = (1.0 - dh) * (1.0 - dw);
+  float w01 = (1.0 - dh) * dw;
+  float w10 = dh * (1.0 - dw);
+  float w11 = dh * dw;
+
+  uvec2 p00 = pos_bf16[(h0 * 48u + w0) * 288u + tid];
+  uvec2 p01 = pos_bf16[(h0 * 48u + w1) * 288u + tid];
+  uvec2 p10 = pos_bf16[(h1 * 48u + w0) * 288u + tid];
+  uvec2 p11 = pos_bf16[(h1 * 48u + w1) * 288u + tid];
+
+  vec4 v00 = vec4(unpack_bf16x2(p00.x), unpack_bf16x2(p00.y));
+  vec4 v01 = vec4(unpack_bf16x2(p01.x), unpack_bf16x2(p01.y));
+  vec4 v10 = vec4(unpack_bf16x2(p10.x), unpack_bf16x2(p10.y));
+  vec4 v11 = vec4(unpack_bf16x2(p11.x), unpack_bf16x2(p11.y));
+
+  uint idx = s * 288u + tid;
+  X[idx] += w00 * v00 + w01 * v01 + w10 * v10 + w11 * v11;
+}
