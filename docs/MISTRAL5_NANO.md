@@ -48,7 +48,8 @@ The single-turn CLI uses `<s>[INST]...[/INST]`, greedy decoding and a 512-token 
 prints its IDs without starting the model. `--serve` is a local standard-input protocol, not an HTTP listener.
 Wait for `READY`, then send `GEN 32 temperature=0 top_p=0.95 top_k=20 seed=1 1,3,14603,1460,1032,2984,9314,1032,2130,1063,4`
 followed by a newline. Read `T` lines through `DONE` or `ERR`. Send `QUIT` to exit. Nonzero temperatures require
-a seed and `top_k` from 1 to 64. No image, tool, multi-slot or conversation-cache interface is implemented.
+a seed and `top_k` from 1 to 64. See [vision input](MISTRAL5_VISION.md) for opt-in `--vision`, `--image`
+and `img=<offset>:<hex>` multimodal requests. No tool, multi-slot or conversation-cache interface is implemented here.
 
 ## Compare
 
