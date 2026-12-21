@@ -70,7 +70,15 @@ class StateDiffTest(unittest.TestCase):
         self.assertIn(("prefill", 2, 4), engine.events)
         buf.free.assert_called_once()
 
+        with mock.patch("yasakani.qwen4_state_diff.snapshot", return_value=blob):
+            wide = compare(engine, list(range(13)), 2, 10)
+        self.assertIn(("verify", 2, 8, True, False, False), engine.events)
+        self.assertIn(("verify", 10, 2, True, False, False), engine.events)
+        self.assertIn(("prefill", 2, 12), engine.events)
+        self.assertIn(("prefill", 10, 12), engine.events)
+        self.assertTrue(wide["prefill_by_8"]["continuation_exact"])
+
     def test_invalid_span(self):
-        for start, width in ((0, 1), (2, 0), (1, 9), (10, 2)):
+        for start, width in ((0, 1), (2, 0), (10, 2)):
             with self.assertRaises(ValueError):
                 compare(None, list(range(12)), start, width)

@@ -83,9 +83,9 @@ def snapshot(engine):
         buf.free()
 
 
-def compare(engine, tokens, start, width, modes=("replay", "verify", "prefill")):
+def compare(engine, tokens, start, width):
     """Compare committed state and a forced next step against eager serial decode."""
-    if start < 1 or width < 1 or start + width >= len(tokens) or ("verify" in modes and width > 8):
+    if start < 1 or width < 1 or start + width >= len(tokens):
         raise ValueError("need a prefix, valid commit width and a continuation token")
     engine.reset()
     prefix = tokens[:start]
@@ -95,19 +95,26 @@ def compare(engine, tokens, start, width, modes=("replay", "verify", "prefill"))
         size = engine.save_state(saved)
         suffix = tokens[start:start + width]
         results = {}
-        for mode in ("serial", *modes):
+        modes = ["serial", "replay", "verify", "prefill"]
+        if width > 8:
+            modes.append("prefill_by_8")
+        for mode in modes:
             if mode != "serial":
                 engine.restore_state(saved, size, prefix, prediction)
             if mode in ("serial", "replay"):
                 for token in suffix:
                     engine.step(token, use_graph=False)
-            elif mode == "verify":
-                engine.verify_batch_logits(suffix, return_logits=True, return_top1_val=False, allow_fallback=False)
             elif mode == "prefill":
                 engine.prefill(suffix)
             else:
-                raise ValueError(f"unknown comparison {mode}")
-            engine.get_logits()
+                for offset in range(0, width, 8):
+                    chunk = suffix[offset:offset + 8]
+                    if mode == "verify":
+                        engine.verify_batch_logits(chunk, return_logits=True, return_top1_val=False, allow_fallback=False)
+                    else:
+                        engine.prefill(chunk)
+            if not np.isfinite(engine.get_logits()).all():
+                raise ValueError("nonfinite frontier logits")
             state = snapshot(engine)
             engine.step(tokens[start + width], use_graph=False)
             follow = engine.get_logits().copy()
@@ -139,8 +146,9 @@ def main():
     parser.add_argument("--ple", required=True, help="PLE8 file for mmap")
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--tokens", type=Path, required=True, help="JSON array of token IDs, repeated as needed")
+    parser.add_argument("--output", type=Path, help="write JSON separately from native engine logs")
     parser.add_argument("--prefix", type=int, nargs="+", default=[60, 252, 508, 2044])
-    parser.add_argument("--width", type=int, default=8, help="commit width, above 8 only compare replay and prefill")
+    parser.add_argument("--width", type=int, default=8, help="suffix length. Above 8, chain verification calls and also test prefill in chunks of 8")
     args = parser.parse_args()
     tokens = json.loads(args.tokens.read_text(encoding="utf-8"))
     if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
@@ -149,12 +157,17 @@ def main():
         parser.error("prefixes and width must be positive")
     size = max(args.prefix) + args.width + 1
     tokens *= (size + len(tokens) - 1) // len(tokens)
-    modes = ("replay", "verify", "prefill") if args.width <= 8 else ("replay", "prefill")
+    reports = []
     with Qwen4Engine(args.model, args.ple, dll=args.dll, ple_mode="mmap",
                      max_ctx=max(4096, size), use_graph=False) as engine:
         for start in args.prefix:
-            result = compare(engine, tokens, start, args.width, modes)
-            print(json.dumps({"prefix": start, "width": args.width, **result}), flush=True)
+            result = compare(engine, tokens, start, args.width)
+            reports.append({"prefix": start, "width": args.width, **result})
+    report = json.dumps(reports, indent=2, allow_nan=False)
+    if args.output:
+        args.output.write_text(report + "\n", encoding="utf-8")
+    else:
+        print(report)
 
 
 if __name__ == "__main__":
