@@ -18,6 +18,13 @@ T number(std::string_view s) {
     return value;
 }
 
+inline std::string sanitize_error(std::string_view msg) {
+    std::string out;
+    out.reserve(msg.size());
+    for (char c : msg) out.push_back((c == '\r' || c == '\n') ? ' ' : c);
+    return out.find_first_not_of(' ') == std::string::npos ? std::string("invalid request") : out;
+}
+
 // Single stream, token IDs (plus optional inline PNG/JPEG img=<offset>:<hex> when --vision is on),
 // no implicit cache or cross-request state.
 inline Request parse_request(const std::string& line, int vocab, bool vision = false, Token img_token = -1) {
@@ -91,7 +98,7 @@ inline void serve(Engine& engine, int vocab) {
                         (long long)r.counts.files, r.prompt_tokens - 1, (long long)r.counts.offloaded,
                         r.windows, r.prefill_ms);
         } catch (const std::invalid_argument& error) {
-            std::printf("ERR %s\n", error.what());
+            std::printf("ERR %s\n", sanitize_error(error.what()).c_str());
         }
     }
 }

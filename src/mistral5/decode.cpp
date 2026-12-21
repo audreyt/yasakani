@@ -2,6 +2,7 @@
 #include "decode.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include <chrono>
+#include <limits>
 
 namespace yskn::nano {
 using Clock = std::chrono::steady_clock;
@@ -80,7 +81,10 @@ struct ImagesScope {
 }  // namespace
 
 Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& emit) {
-    if (q.prompt.empty() || q.limit < 1 || q.prompt.size() + static_cast<size_t>(q.limit) > static_cast<size_t>(e.context))
+    if (e.context < 1 || q.prompt.empty() || q.limit < 1)
+        throw std::invalid_argument("prompt and completion must fit context");
+    const auto ctx = static_cast<size_t>(e.context);
+    if (q.prompt.size() > ctx || static_cast<size_t>(q.limit) > ctx - q.prompt.size())
         throw std::invalid_argument("prompt and completion must fit context");
     validate_request_images(q.prompt, q.images, e.vision, e.img_token);
 
@@ -112,7 +116,7 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
                 blk.rows.size() != static_cast<size_t>(blk.n_rows) * static_cast<size_t>(e.n_embd))
                 throw std::runtime_error("image encoder returned inconsistent embedding shape");
             const size_t extra = static_cast<size_t>(blk.n_rows - 1);
-            const size_t headroom = static_cast<size_t>(e.context) - expanded - static_cast<size_t>(q.limit);
+            const size_t headroom = ctx - expanded - static_cast<size_t>(q.limit);
             if (extra > headroom)
                 throw std::invalid_argument("expanded prompt and completion must fit context");
             expanded += extra;
@@ -150,6 +154,8 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
                                                          pos, encoded[i].grid));
                     pos += encoded[i].n_rows;
                     done = encoded[i].offset + 1;
+                    encoded[i].rows.clear();
+                    encoded[i].rows.shrink_to_fit();
                 }
             }
             if (pos != before) throw std::runtime_error("multimodal prefill position mismatch");

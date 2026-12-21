@@ -202,6 +202,7 @@ inline bool is_recoverable_encode_error(std::string_view msg) {
     static constexpr std::string_view kFatal[] = {
         "cuda", "CUDA", "cuBLAS", "cublas", "stream", "reclaim", "pinning",
         "device", "out of memory", "no room on the card", "reading the image tokens",
+        "illegal", "launch failure", "encoder's buffers", "encoder's weights", "streaming a layer",
     };
     for (const auto kw : kFatal) {
         if (msg.find(kw) != std::string_view::npos) return false;

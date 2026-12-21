@@ -266,6 +266,11 @@ void test_protocol_validation() {
                       " img=4:" + hex_png + " img=5:" + hex_png + " 10,256,256,256,256,256,20",
                       300, true, kImgToken);
     }, "more than 4 images");
+
+    // Error line sanitization (prevents multiline or blank ERR from breaking pipe framing)
+    check(sanitize_error("line1\nline2\r\nline3") == "line1 line2  line3", "newline sanitization");
+    check(sanitize_error("") == "invalid request", "empty error fallback");
+    check(sanitize_error("\r\n  ") == "invalid request", "whitespace-only error fallback");
 }
 
 void test_interleaved_prefill_and_recovery() {
@@ -358,15 +363,20 @@ void test_interleaved_prefill_and_recovery() {
         check(s.images_done_calls == prev_done + 1 && s.events.empty(), "cleanup on decode error");
     }
     // Fatal GPU error -> runtime_error (retires worker)
-    s.force_encode_status = Status::Error;
-    s.force_encode_msg = "mistral5: no room on the card for the image encoder";
-    {
+    for (const char* fatal_msg : {
+             "mistral5: no room on the card for the image encoder",
+             "mistral5: streaming a layer: out of memory",
+             "mistral5: the encoder's buffers: invalid argument",
+             "mistral5: the encoder's weights: launch failure",
+         }) {
+        s.force_encode_status = Status::Error;
+        s.force_encode_msg = fatal_msg;
         Request q;
         q.prompt = {10, kImgToken, 20};
         q.images = {{1, png}};
         q.limit = 2;
         const int prev_done = s.images_done_calls;
-        expect_runtime([&] { generate(e, q, [](Tokens) {}); }, "fatal card OOM error");
+        expect_runtime([&] { generate(e, q, [](Tokens) {}); }, fatal_msg);
         check(s.images_done_calls == prev_done + 1, "cleanup on fatal encode error");
     }
     // Corrupt encoder output shape -> runtime_error

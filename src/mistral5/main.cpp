@@ -70,6 +70,7 @@ std::string section(const basalt::core::ModelFile& file, const char* name) {
 
 class Text {
     basalt::program::Tokenizer codec_;
+    std::string img_pad_;
 public:
     Token eos;
     Token img = -1;
@@ -86,9 +87,9 @@ public:
             throw std::runtime_error("no single end-of-turn token");
         eos = end.front();
         if (vision) {
-            const std::string pad = adapter.token_names().image_pad;
+            img_pad_ = adapter.token_names().image_pad;
             std::vector<Token> imgs;
-            if (pad.empty() || !codec_.encode(pad, true, {}, {}, imgs, err) ||
+            if (img_pad_.empty() || !codec_.encode(img_pad_, true, {}, {}, imgs, err) ||
                 imgs.size() != 1 || !codec_.is_special(imgs.front()))
                 throw std::runtime_error("no single image placeholder token");
             img = imgs.front();
@@ -99,7 +100,7 @@ public:
         std::vector<Token> ids;
         std::string err;
         std::string prefix = "<s>[INST]";
-        for (size_t i = 0; i < n_images; ++i) prefix += "[IMG]";
+        for (size_t i = 0; i < n_images; ++i) prefix += img_pad_;
         const auto end = prefix.size() + body.size();
         if (!codec_.encode(prefix + body + "[/INST]", true, {{prefix.size(), end}},
                            {prefix.size(), end}, ids, err)) throw std::runtime_error(err);
