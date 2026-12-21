@@ -1,7 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
 import struct
 import unittest
+from unittest import mock
 
-from yasakani.qwen4_state_diff import differences
+from tests.test_qwen4_qualify import ToyEngine
+
+from yasakani.qwen4_state_diff import compare, differences
 
 
 def fixture(ple=3):
@@ -42,3 +46,31 @@ class StateDiffTest(unittest.TestCase):
                 differences(a, b)
         with self.assertRaises(ValueError):
             differences(a[:-1], a[:-1])
+
+    def test_restore_and_force_same_token(self):
+        engine = ToyEngine()
+        buf = mock.Mock()
+        engine.host_buffer = mock.Mock(return_value=buf)
+        engine.state_bytes = lambda: 1
+        engine.save_state = lambda b: (engine.pos, engine.history)
+
+        def restore(b, saved, tokens, prediction):
+            self.assertIs(b, buf)
+            engine.pos, engine.history = saved
+
+        engine.restore_state = restore
+        blob = fixture()
+        changed = blob.copy()
+        changed[136] = 1
+        with mock.patch("yasakani.qwen4_state_diff.snapshot", side_effect=[blob, blob, changed, blob]):
+            result = compare(engine, [1, 2, 3, 4, 5], 2, 2)
+        self.assertEqual(result["verify"]["bytes_changed"], {"gdn_state.0": 1})
+        self.assertTrue(all(x["continuation_exact"] for x in result.values()))
+        self.assertIn(("verify", 2, 2, True, False, False), engine.events)
+        self.assertIn(("prefill", 2, 4), engine.events)
+        buf.free.assert_called_once()
+
+    def test_invalid_span(self):
+        for start, width in ((0, 1), (2, 0), (1, 9), (10, 2)):
+            with self.assertRaises(ValueError):
+                compare(None, list(range(12)), start, width)

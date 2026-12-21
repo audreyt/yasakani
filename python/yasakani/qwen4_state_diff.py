@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Compare trusted, same-engine Qwen4 v3 checkpoints without writing model state to disk."""
 
 import ctypes
