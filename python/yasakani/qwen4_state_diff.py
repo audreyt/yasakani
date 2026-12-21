@@ -1,14 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare trusted, same-engine Qwen4 v3 checkpoints without writing model state to disk."""
+"""Compare Qwen4 state after serial replay, verification and prefill of the same tokens.
 
+Only inspect v3 checkpoints saved by the current engine. Pool indices in the report
+are zero-based within each component, not transformer layer numbers. A byte
+difference alone does not establish a change in the model's next prediction.
+"""
+
+import argparse
 import ctypes
+import hashlib
+import json
+from pathlib import Path
 import struct
 
 import numpy as np
 
+from .qwen4_native import Qwen4Engine, Qwen4Error
+
 
 def _segments(blob):
-    # Mirror Q4StateHeader and EngineQwen4::state_segments. Reject unfamiliar layouts.
+    # src/qwen4/q4_state_blob.hpp (packed Q4StateHeader) and
+    # EngineQwen4::state_segments define this layout. Reject unknown versions.
     if len(blob) < 136 or struct.unpack_from("<4sII", blob) != (b"YQ4S", 3, 136):
         raise ValueError("expected a Qwen4 v3 checkpoint")
     total, = struct.unpack_from("<Q", blob, 16)
@@ -127,47 +139,70 @@ def compare(engine, tokens, start, width):
                     "bytes_changed": differences(reference, state),
                     "continuation_exact": logits.tobytes() == follow.tobytes(),
                     "top1_match": int(logits.argmax()) == int(follow.argmax()),
-                    "max_abs": float(np.max(np.abs(logits - follow))),
+                    "max_abs": float(np.max(np.abs(logits.astype(np.float64) - follow))),
                 }
+            del state
         return results
     finally:
         saved.free()
 
 
-def main():
-    import argparse
-    import json
-    from pathlib import Path
-
-    from .qwen4_native import Qwen4Engine
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--ple", required=True, help="PLE8 file for mmap")
-    parser.add_argument("--dll", type=Path, required=True)
-    parser.add_argument("--tokens", type=Path, required=True, help="JSON array of token IDs, repeated as needed")
-    parser.add_argument("--output", type=Path, help="write JSON separately from native engine logs")
-    parser.add_argument("--prefix", type=int, nargs="+", default=[60, 252, 508, 2044])
-    parser.add_argument("--width", type=int, default=8, help="suffix length. Above 8, chain verification calls and also test prefill in chunks of 8")
-    args = parser.parse_args()
-    tokens = json.loads(args.tokens.read_text(encoding="utf-8"))
-    if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
-        parser.error("expected a nonempty array of nonnegative token IDs")
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Compare Qwen4 v3 checkpoints and one forced continuation against eager serial decode.",
+        epilog="Differences are observations. Exit 0 means the report was written, not that every path matched.",
+    )
+    parser.add_argument("--weights", type=Path, required=True, help="Qwen4 weights container")
+    parser.add_argument("--ple", type=Path, required=True, help="PLE8 sidecar for mmap")
+    parser.add_argument("--library", type=Path, required=True, help="Qwen4 native library")
+    parser.add_argument("--tokens", type=Path, required=True, help="JSON array with prefix, suffix and one more token")
+    parser.add_argument("--output", type=Path, required=True, help="JSON report, no checkpoint contents")
+    parser.add_argument("--prefix", type=int, nargs="+", default=[60, 252, 508, 2044],
+                        help="prefix lengths in tokens (default: 60 252 508 2044)")
+    parser.add_argument("--width", type=int, default=8,
+                        help="suffix length (default: 8). Above 8, also test prefill in chunks of 8")
+    args = parser.parse_args(argv)
     if min(args.prefix) < 1 or args.width < 1:
         parser.error("prefixes and width must be positive")
-    size = max(args.prefix) + args.width + 1
-    tokens *= (size + len(tokens) - 1) // len(tokens)
-    reports = []
-    with Qwen4Engine(args.model, args.ple, dll=args.dll, ple_mode="mmap",
-                     max_ctx=max(4096, size), use_graph=False) as engine:
-        for start in args.prefix:
-            result = compare(engine, tokens, start, args.width)
-            reports.append({"prefix": start, "width": args.width, **result})
-    report = json.dumps(reports, indent=2, allow_nan=False)
-    if args.output:
-        args.output.write_text(report + "\n", encoding="utf-8")
-    else:
-        print(report)
+    required = max(args.prefix) + args.width + 1
+    try:
+        for path in (args.weights, args.ple, args.library, args.tokens):
+            if not path.is_file():
+                raise ValueError(f"input is not a file: {path}")
+            if args.output.exists() and args.output.samefile(path):
+                raise ValueError("output must be separate from input files")
+        raw = args.tokens.read_bytes()
+        tokens = json.loads(raw)
+        if not isinstance(tokens, list) or any(type(t) is not int or not 0 <= t < 2**31 for t in tokens):
+            raise ValueError("expected a JSON array of nonnegative int32 token IDs")
+        if len(tokens) < required:
+            raise ValueError(f"need at least {required} tokens including the forced continuation, got {len(tokens)}")
+        cases = []
+        max_ctx = max(4096, required)
+        with Qwen4Engine(args.weights, args.ple, dll=args.library.resolve(), ple_mode="mmap",
+                         max_ctx=max_ctx, use_graph=False) as engine:
+            if max(tokens[:required]) >= engine.vocab_size:
+                raise ValueError("token ID outside the model vocabulary")
+            for start in args.prefix:
+                results = compare(engine, tokens, start, args.width)
+                cases.append({"prefix": start, "width": args.width, "results": results})
+        report = {
+            "library": str(args.library.resolve()), "weights": str(args.weights), "ple": str(args.ple),
+            "tokens_sha256": hashlib.sha256(raw).hexdigest(), "max_ctx": max_ctx, "ple_mode": "mmap",
+            "cases": cases,
+        }
+        args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    except (OSError, ValueError, Qwen4Error) as exc:
+        parser.error(str(exc))
+    for case in cases:
+        print(f"Prefix {case['prefix']} tokens, suffix {args.width} tokens")
+        for mode, result in case["results"].items():
+            changed = sorted({key.split(".")[0] for key in result["bytes_changed"]})
+            state = "changed " + ", ".join(changed) if changed else "byte-identical"
+            follow = "bitwise match" if result["continuation_exact"] else (
+                f"max abs {result['max_abs']:.6g}, top-1 {'same' if result['top1_match'] else 'different'}")
+            print(f"  {mode}  |  state {state}  |  next logits {follow}")
+    print(f"JSON report written to {args.output}")
 
 
 if __name__ == "__main__":

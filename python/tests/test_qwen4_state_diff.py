@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
 import struct
 import unittest
 from unittest import mock
 
 from tests.test_qwen4_qualify import ToyEngine
 
-from yasakani.qwen4_state_diff import compare, differences
+from yasakani.qwen4_state_diff import compare, differences, main
 
 
 def fixture(ple=3):
@@ -82,3 +87,41 @@ class StateDiffTest(unittest.TestCase):
         for start, width in ((0, 1), (2, 0), (10, 2)):
             with self.assertRaises(ValueError):
                 compare(None, list(range(12)), start, width)
+
+
+class CommandTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tokens = Path(tmp.name) / "tokens.json"
+        self.output = Path(tmp.name) / "diff.json"
+        self.tokens.write_text("[1, 2, 3, 4]", encoding="utf-8")
+        self.args = [part for arg in ("--weights", "--ple", "--library", "--tokens")
+                     for part in (arg, str(self.tokens))]
+        self.args += ["--prefix", "1", "--width", "2", "--output", str(self.output)]
+
+    def test_bad_input_before_open(self):
+        with mock.patch("yasakani.qwen4_state_diff.Qwen4Engine") as engine:
+            for data in ("[1, 2, 3]", "[1, true, 3, 4]", "[-1, 2, 3, 4]", "null", "["):
+                self.tokens.write_text(data, encoding="utf-8")
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    main(self.args)
+            engine.assert_not_called()
+            self.assertFalse(self.output.exists())
+
+    def test_output_cannot_overwrite_input(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            main(self.args[:-1] + [str(self.tokens)])
+        self.assertEqual(json.loads(self.tokens.read_text(encoding="utf-8")), [1, 2, 3, 4])
+
+    def test_differences_are_reported(self):
+        result = {"verify": {"bytes_changed": {"kv_ring.2": 1}, "continuation_exact": False,
+                             "top1_match": True, "max_abs": 0.125}}
+        text = io.StringIO()
+        with mock.patch("yasakani.qwen4_state_diff.Qwen4Engine", return_value=ToyEngine()), \
+                mock.patch("yasakani.qwen4_state_diff.compare", return_value=result), contextlib.redirect_stdout(text):
+            main(self.args)
+        report = json.loads(self.output.read_text(encoding="utf-8"))
+        self.assertEqual(report["cases"], [{"prefix": 1, "width": 2, "results": result}])
+        self.assertIn("state changed kv_ring", text.getvalue())
+        self.assertIn("top-1 same", text.getvalue())
