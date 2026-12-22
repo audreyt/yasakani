@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decode.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include <algorithm>
 #include <chrono>
 #include <limits>
 
@@ -228,5 +230,69 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
     std::fprintf(stderr, "yskn_nano: %d tokens, %.3f ms, %d windows (%d lookup), %lld file lookups\n",
                  result.generated, result.decode_ms, result.windows, result.lookup, (long long)result.counts.files);
     return result;
+}
+
+std::vector<std::vector<float>> score(Engine& e, const ScoreRequest& q, int vocab) {
+    size_t longest = 0;
+    for (const auto& tail : q.tails) {
+        if (tail.empty()) throw std::invalid_argument("empty tail");
+        longest = std::max(longest, tail.size());
+    }
+    if (e.context < 1 || vocab < 1 || q.picks.empty() || q.shared.empty() || !longest)
+        throw std::invalid_argument("prompt must fit context");
+    const auto ctx = static_cast<size_t>(e.context);
+    if (q.shared.size() > ctx || longest > ctx - q.shared.size())
+        throw std::invalid_argument("prompt must fit context");
+    for (Token pick : q.picks) {
+        if (pick < 0 || pick >= vocab) throw std::invalid_argument("token outside vocabulary");
+    }
+    const auto at = static_cast<int64_t>(q.shared.size());
+    const auto read = [&](Tokens ids, int64_t pos) {
+        if (ids.empty()) return;
+        basalt::model::PrefillRequest p;
+        p.tokens = ids.data();
+        p.n_tokens = static_cast<int>(ids.size());
+        p.pos = pos;
+        p.rows_after = 0;
+        require(e.session.prefill_chunk(p));
+        e.session.end_prompt();
+    };
+    // Some layers carry a running state, so it takes more than a position to go back to the end of the shared part.
+    std::vector<uint8_t> kept;
+    const auto checkpoint = [&](bool save) {
+        basalt::core::RunningState state;
+        std::string error;
+        require(e.session.running_state(at, save, state));
+        if (save) {
+            kept.resize(state.bytes());
+            std::copy(state.head.begin(), state.head.end(), kept.begin());
+        } else if (state.bytes() != kept.size()) {
+            throw std::runtime_error("running state size changed");
+        }
+        if (!(save ? basalt::core::running_copy_out(state, kept.data(), error)
+                   : basalt::core::running_copy_in(state, kept.data(), error)))
+            throw std::runtime_error(error);
+        if (!save) require(e.session.running_restored(at, kept.data()));
+    };
+
+    read(q.shared, 0);
+    if (q.tails.size() > 1) checkpoint(true);
+    std::vector<float> logits(static_cast<size_t>(vocab));
+    std::vector<std::vector<float>> scores;
+    for (const auto& tail : q.tails) {
+        if (!scores.empty()) checkpoint(false);
+        read(Tokens(tail).first(tail.size() - 1), at);
+        basalt::model::DecodeRequest r;
+        r.tokens = &tail.back();
+        r.n_tokens = 1;
+        r.pos = at + static_cast<int64_t>(tail.size()) - 1;
+        r.logits = logits.data();
+        require(e.session.decode_window(r));
+        if (auto code = basalt::kernels::wait_abort_code())
+            throw std::runtime_error(basalt::kernels::wait_abort_text(code));
+        auto& row = scores.emplace_back();
+        for (Token pick : q.picks) row.push_back(logits[static_cast<size_t>(pick)]);
+    }
+    return scores;
 }
 }  // namespace yskn::nano

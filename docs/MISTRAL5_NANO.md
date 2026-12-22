@@ -51,6 +51,20 @@ followed by a newline. Read `T` lines through `DONE` or `ERR`. Send `QUIT` to ex
 a seed and `top_k` from 1 to 64. See [vision input](MISTRAL5_VISION.md) for opt-in `--vision`, `--image`
 and `img=<offset>:<hex>` multimodal requests. No tool, multi-slot or conversation-cache interface is implemented here.
 
+## Score options without generating
+
+A `--serve` process also takes `SCORE picks shared tail [tail ...]`, each a comma-separated list of token IDs. A tail
+continues the shared prompt. For every tail the answer has one line `S` with the logits of the picks as the next token,
+in the order of the picks. `SCORED` ends the answer. Nothing is generated.
+
+The shared part is read once. Nano has layers with a running state, so the process saves that state at the end of the
+shared part and restores it before each further tail.
+
+Nano starts its answer with its thinking. To score answers, end each tail with `[THINK][/THINK]` after `[/INST]`.
+Logits move a little with the placement of the experts, unless `--diag-tier-frozen` is set, and with the place where a
+prompt of more than about 300 tokens is divided, because Basalt then reads a chunk at once. This matters only between
+options that are almost equal.
+
 ## Compare
 
 Compile the unmodified reference separately. Start a fresh process for each engine and run.

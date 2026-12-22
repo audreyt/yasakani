@@ -25,6 +25,29 @@ inline std::string sanitize_error(std::string_view msg) {
     return out.find_first_not_of(' ') == std::string::npos ? std::string("invalid request") : out;
 }
 
+inline std::vector<Token> parse_ids(std::string_view ids, int vocab) {
+    std::vector<Token> all;
+    for (;;) {
+        const auto end = ids.find(',');
+        const Token t = number<Token>(ids.substr(0, end));
+        if (t < 0 || t >= vocab) throw std::invalid_argument("token outside vocabulary");
+        all.push_back(t);
+        if (end == ids.npos) return all;
+        ids.remove_prefix(end + 1);
+    }
+}
+
+inline ScoreRequest parse_score(const std::string& line, int vocab) {
+    std::istringstream in(line);
+    std::string word, picks, shared;
+    if (!(in >> word >> picks >> shared) || word != "SCORE")
+        throw std::invalid_argument("expected SCORE picks shared tail [tail ...]");
+    ScoreRequest q{parse_ids(picks, vocab), parse_ids(shared, vocab), {}};
+    while (in >> word) q.tails.push_back(parse_ids(word, vocab));
+    if (q.tails.empty()) throw std::invalid_argument("expected SCORE picks shared tail [tail ...]");
+    return q;
+}
+
 // Single stream, token IDs (plus optional inline PNG/JPEG img=<offset>:<hex> when --vision is on),
 // no implicit cache or cross-request state.
 inline Request parse_request(const std::string& line, int vocab, bool vision = false, Token img_token = -1) {
@@ -42,15 +65,7 @@ inline Request parse_request(const std::string& line, int vocab, bool vision = f
     while (in >> word) {
         const auto eq = word.find('=');
         if (eq == std::string::npos) {
-            std::string_view ids(word);
-            for (;;) {
-                const auto end = ids.find(',');
-                const Token t = number<Token>(ids.substr(0, end));
-                if (t < 0 || t >= vocab) throw std::invalid_argument("token outside vocabulary");
-                q.prompt.push_back(t);
-                if (end == ids.npos) break;
-                ids.remove_prefix(end + 1);
-            }
+            q.prompt = parse_ids(word, vocab);
             if (in >> word) throw std::invalid_argument("unexpected input after prompt");
             break;
         }
@@ -87,6 +102,15 @@ inline void serve(Engine& engine, int vocab) {
     std::fflush(stdout);
     for (std::string line; std::getline(std::cin, line) && line != "QUIT"; std::fflush(stdout)) {
         try {
+            if (line == "SCORE" || line.starts_with("SCORE ")) {
+                for (const auto& row : score(engine, parse_score(line, vocab), vocab)) {
+                    std::printf("S");
+                    for (float logit : row) std::printf(" %.6g", logit);
+                    std::printf("\n");
+                }
+                std::printf("SCORED\n");
+                continue;
+            }
             const auto q = parse_request(line, vocab, engine.vision, engine.img_token);
             const auto r = generate(engine, q, [](Tokens rows) {
                 for (Token t : rows) std::printf("T %d\n", t);

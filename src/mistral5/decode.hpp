@@ -15,6 +15,12 @@ struct Request {
     Request() { sampling.greedy = true; sampling.temperature = 0; }
 };
 
+// Prompts that start alike: "shared", then one of "tails".
+struct ScoreRequest {
+    std::vector<Token> picks, shared;
+    std::vector<std::vector<Token>> tails;
+};
+
 struct Engine {
     basalt::model::ModelSession& session;
     int context;
@@ -35,4 +41,6 @@ struct Result {
 
 void require(const basalt::model::Result& r);
 Result generate(Engine& engine, const Request& request, const std::function<void(Tokens)>& emit);
+// For each tail, the logits of "picks" as the next token. Generates nothing.
+std::vector<std::vector<float>> score(Engine& engine, const ScoreRequest& request, int vocab);
 }  // namespace yskn::nano
