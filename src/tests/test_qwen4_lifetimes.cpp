@@ -275,11 +275,11 @@ void launch_q4_gdn_norm_gate_q8(float const*, float const*, float const*, int*, 
 void launch_q4_gdn_prefill_chunk64(float const*, float const*, float const*, float*, float const*, float const*, float*, float*, float*, float*, float*, float*, float*, float*, int, yskn_q4::Q4GdnChunkHandle const&) {}
 void launch_q4_gdn_commit_all(const float*, const float*, const float*, const float*, const float*, float*, const int32_t*, int, cudaStream_t, int) {}
 void launch_q4_gdn_conv_commit_all(const float*, float*, const int32_t*, int, cudaStream_t) {}
-void launch_q4_qsa_prep(float const*, float const*, float const*, float const*, float const*, int const*, int, int, float, float, float*, float*, float*, uint16_t*, uint16_t*, yskn_q4::Q4RotG4Layer, uint8_t*, float*, float*, int*, int*, cudaStream_t, float*, int*, int const*, int, float const*) {}
+void launch_q4_qsa_prep(float const*, float const*, float const*, float const*, float const*, int const*, int, int, float, float, float*, float*, float*, uint16_t*, uint16_t*, yskn_q4::Q4RotG4Layer, uint8_t*, float*, float*, int*, int*, cudaStream_t, float*, int*, int const*, int, float const*, yskn_q4::Q4QsaPrefillView) {}
 void launch_q4_qsa_concat_qkv_idx(float const*, float const*, float*, int, cudaStream_t) {}
 void launch_q4_qsa_index_select(float const*, uint8_t const*, float const*, int const*, int, int, int*, float*, cudaStream_t, int) {}
 void launch_q4_qsa_pointer(float const*, uint16_t const*, yskn_q4::Q4RotG4Layer, int, int, int, int, int, float*, cudaStream_t) {}
-void launch_q4_qsa_attn(float const*, float const*, uint16_t const*, uint16_t const*, yskn_q4::Q4RotG4Layer, int const*, int const*, int, int, float*, float*, float*, float*, __half*, cudaStream_t, uint16_t*, uint16_t*, int, uint32_t*, bool, yskn_q4::Q4QsaRingSnapshot) {}
+void launch_q4_qsa_attn(float const*, float const*, uint16_t const*, uint16_t const*, yskn_q4::Q4RotG4Layer, int const*, int const*, int, int, float*, float*, float*, float*, __half*, cudaStream_t, uint16_t*, uint16_t*, int, uint32_t*, bool, yskn_q4::Q4QsaRingSnapshot, yskn_q4::Q4QsaPrefillView) {}
 void launch_q4_qsa_rotg4_snap_all(yskn_q4::Q4QsaVerifyMeta const*, int const*, int, cudaStream_t, int) {}
 void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta*, const int32_t*, const int32_t*, int, cudaStream_t, int) {}
 void launch_q4_moe_router_route(yskn_q4::Q4Weight const&, float const*, float const*, float*, uint32_t*, float*, float*, int, int, int, int, cudaStream_t, int8_t const*, int8_t*, float*, int*, int*, int*, int*, uint32_t*) {}

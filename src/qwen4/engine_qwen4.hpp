@@ -1755,7 +1755,7 @@ class EngineQwen4 {
                           const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped = false,
                           int layer_idx = -1, bool verify_mode = false);
   void run_decoder_layer(int lid, const Q4LoopLayerSlot* extra_slot,
-                         int T, bool verify_m8, bool sparse_now, int max_groups_cap,
+                         int T, bool verify_m8, bool prefill_qsa, bool sparse_now, int max_groups_cap,
                          bool use_pdl_hc, bool use_pdl_lin, bool pf_prof,
                          bool capture_dflash_tap,
                          const float* next_norm, float* next_Hn,
@@ -1772,7 +1772,8 @@ class EngineQwen4 {
                       const uint16_t* d_vis_bf16 = nullptr,
                       const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0,
                       bool lm_argmax_only = false,
-                      bool allow_sh_overlap = true);
+                      bool allow_sh_overlap = true,
+                      bool prefill_qsa = false);
   Q4QsaRingSnapshot qsa_ring_snapshot(size_t qsa_idx) const;
   void ensure_verify_buffers();
   void verify_stage_m8_impl(const int32_t* tokens, int32_t n,
@@ -1952,6 +1953,8 @@ class EngineQwen4 {
   float *d_gbeta_ = nullptr, *d_gg_ = nullptr, *d_gcore_ = nullptr, *d_gout_ = nullptr;
   float *d_qsa_in_ = nullptr, *d_qsa_qkv_tmp_ = nullptr, *d_qsa_idx_tmp_ = nullptr;
   float *d_qsa_q_ = nullptr, *d_qsa_gate_ = nullptr, *d_qsa_iq_ = nullptr, *d_qsa_out_ = nullptr;
+  uint16_t *d_qsa_saved_k_ = nullptr, *d_qsa_saved_v_ = nullptr;
+  int32_t* d_qsa_saved_tags_ = nullptr;
   float *d_qsa_pm_ = nullptr, *d_qsa_pl_ = nullptr, *d_qsa_po_ = nullptr;
 #if defined(YSKN_HIP_RDNA4)
   uint16_t* d_qsa_predec_k_ = nullptr;
