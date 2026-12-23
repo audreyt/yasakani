@@ -17,6 +17,13 @@
 #include <random>
 
 namespace yskn_q4 {
+
+// HIP has separate fused epilogues which do not expose the FFN row.
+#if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
+static constexpr bool kLnordHcSteering = false;
+#else
+static constexpr bool kLnordHcSteering = true;
+#endif
 namespace {
 
 #if !defined(YSKN_HIP_RDNA4)
@@ -2947,8 +2954,9 @@ void EngineQwen4::run_decoder_layer(
     launch_q4_xcache_resolve_fill(xcache_, lid - xcache_.L0, d_eid_, st_);
   }
   const bool do_steer_ffn = steer_.has_ffn(lid);
+  const bool allow_lnord_hc = !do_steer_ffn || kLnordHcSteering;
   const bool overlap_sh_q8 =
-      (!do_steer_ffn && lw.moe_is_lnord &&
+      (allow_lnord_hc && lw.moe_is_lnord &&
 #if defined(YSKN_HIP_RDNA4)
        T >= 2 && allow_sh_overlap &&
 #endif
@@ -2983,7 +2991,7 @@ void EngineQwen4::run_decoder_layer(
 #endif
   if (lw.moe_is_lnord) {
     const bool fuse_lnord_sh9 =
-        !do_steer_ffn &&
+        allow_lnord_hc &&
         (T <= 32) &&
         is_lnord_dtype(lw.sh_gu.dtype) && is_lnord_dtype(lw.sh_down.dtype) &&
         lw.sh_gu_contiguous &&
@@ -3005,6 +3013,7 @@ void EngineQwen4::run_decoder_layer(
       sh.down_tau  = static_cast<const float*>(lw.sh_down.scale);
       sh.sh_g      = d_sh_g_;
       Q4MoeLnordHcDesc mlp_hc{};
+      if (do_steer_ffn) mlp_hc.steer = {&steer_, lid, d_y_};
       mlp_hc.H           = d_H_;
       mlp_hc.inj4        = d_hc_inj_;
       mlp_hc.next_w1p    = next_norm;
@@ -3022,7 +3031,7 @@ void EngineQwen4::run_decoder_layer(
           lw.sh_gu_contiguous &&
           lw.sh_gu.sg_in == lw.moe_lnord.sg_in_w13 &&
           lw.sh_down.sg_in != nullptr;
-      if (!do_steer_ffn && T <= ver_cap && !fuse_lnord_sh && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
+      if (allow_lnord_hc && T <= ver_cap && !fuse_lnord_sh && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
 #if defined(YSKN_HIP_RDNA4)
         const bool fuse_hip_m1_sh_q8 =
             (T == 1 && !overlap_sh_q8 && mlp_hc_q8_pre &&
@@ -3042,6 +3051,7 @@ void EngineQwen4::run_decoder_layer(
           }
         }
         Q4MoeLnordHcDesc mlp_hc{};
+        if (do_steer_ffn) mlp_hc.steer = {&steer_, lid, d_y_};
         mlp_hc.H            = d_H_;
         mlp_hc.inj4         = d_hc_inj_;
         mlp_hc.next_w1p     = next_norm;
@@ -5284,8 +5294,9 @@ void EngineQwen4::profile_decode(int iters) {
     if (p_gdn) mark_b();
     if (p_gdn) mark_a(C_L4_MOE_W13_W2);
     const bool do_steer_ffn = steer_.has_ffn(i);
+    const bool allow_lnord_hc = !do_steer_ffn || kLnordHcSteering;
     const bool overlap_sh_q8 =
-        (!do_steer_ffn && lw.moe_is_lnord && i >= ple_layer_idx_ &&
+        (allow_lnord_hc && lw.moe_is_lnord && i >= ple_layer_idx_ &&
          lw.sh_gu.dtype == DT_Q8_32 && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr);
     if (overlap_sh_q8) {
       ck(cudaEventRecord(ev_ple_start_, st_), "prof sh_q8 fork rec");
@@ -5299,7 +5310,7 @@ void EngineQwen4::profile_decode(int iters) {
     bool mlp_hc_done = false;
     if (lw.moe_is_lnord) {
       const bool fuse_lnord_sh9 =
-          !do_steer_ffn &&
+          allow_lnord_hc &&
           is_lnord_dtype(lw.sh_gu.dtype) && is_lnord_dtype(lw.sh_down.dtype) &&
           lw.sh_gu_contiguous &&
           (lw.sh_gu.lnord_k == 6 || lw.sh_gu.lnord_k == 8) &&
@@ -5320,6 +5331,7 @@ void EngineQwen4::profile_decode(int iters) {
         sh.down_tau  = static_cast<const float*>(lw.sh_down.scale);
         sh.sh_g      = d_sh_g_;
         Q4MoeLnordHcDesc mlp_hc{};
+        if (do_steer_ffn) mlp_hc.steer = {&steer_, i, d_y_};
         mlp_hc.H           = d_H_;
         mlp_hc.inj4        = d_hc_inj_;
         mlp_hc.next_w1p    = next_norm;
@@ -5331,13 +5343,14 @@ void EngineQwen4::profile_decode(int iters) {
         launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, &sh, &mlp_hc, nullptr,
                                    1, 8, pre_rot, moe_lnord_ws_, st_);
         mlp_hc_done = true;
-      } else if (!do_steer_ffn && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
+      } else if (allow_lnord_hc && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
         if (!overlap_sh_q8) {
           run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, 1, use_pdl_lin);
           launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, 512, lw.sh_gu_contiguous, st_);
           ck(q4_dense_gemv_q8(as_q8_view(lw.sh_down), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, 1, use_pdl_lin, st_), "prof sh_down_q8");
         }
         Q4MoeLnordHcDesc mlp_hc{};
+        if (do_steer_ffn) mlp_hc.steer = {&steer_, i, d_y_};
         mlp_hc.H            = d_H_;
         mlp_hc.inj4         = d_hc_inj_;
         mlp_hc.next_w1p     = next_norm;
@@ -5751,8 +5764,9 @@ void EngineQwen4::profile_verify_m8(int iters) {
     if (p_gdn) mark_b();
     if (p_gdn) mark_a(C_L4_MOE_W13_W2);
     const bool do_steer_ffn = steer_.has_ffn(i);
+    const bool allow_lnord_hc = !do_steer_ffn || kLnordHcSteering;
     const bool overlap_sh_q8 =
-        (!do_steer_ffn && lw.moe_is_lnord && i >= ple_layer_idx_ &&
+        (allow_lnord_hc && lw.moe_is_lnord && i >= ple_layer_idx_ &&
          lw.sh_gu.dtype == DT_Q8_32 && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr);
     if (overlap_sh_q8) {
       ck(cudaEventRecord(ev_ple_start_, st_), "m8 sh_q8 fork rec");
@@ -5766,7 +5780,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
     bool mlp_hc_done = false;
     if (lw.moe_is_lnord) {
       const bool fuse_lnord_sh9 =
-          !do_steer_ffn &&
+          allow_lnord_hc &&
           is_lnord_dtype(lw.sh_gu.dtype) && is_lnord_dtype(lw.sh_down.dtype) &&
           lw.sh_gu_contiguous &&
           (lw.sh_gu.lnord_k == 6 || lw.sh_gu.lnord_k == 8) &&
@@ -5787,6 +5801,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
         sh.down_tau  = static_cast<const float*>(lw.sh_down.scale);
         sh.sh_g      = d_sh_g_;
         Q4MoeLnordHcDesc mlp_hc{};
+        if (do_steer_ffn) mlp_hc.steer = {&steer_, i, d_y_};
         mlp_hc.H           = d_H_;
         mlp_hc.inj4        = d_hc_inj_;
         mlp_hc.next_w1p    = next_norm;
@@ -5798,13 +5813,14 @@ void EngineQwen4::profile_verify_m8(int iters) {
         launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, &sh, &mlp_hc, nullptr,
                                    T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
         mlp_hc_done = true;
-      } else if (!do_steer_ffn && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
+      } else if (allow_lnord_hc && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
         if (!overlap_sh_q8) {
           run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, false);
           launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_);
           launch_q4_linear_tc_m8(lw.sh_down, nullptr, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, T, st_, false);
         }
         Q4MoeLnordHcDesc mlp_hc{};
+        if (do_steer_ffn) mlp_hc.steer = {&steer_, i, d_y_};
         mlp_hc.H            = d_H_;
         mlp_hc.inj4         = d_hc_inj_;
         mlp_hc.next_w1p     = next_norm;

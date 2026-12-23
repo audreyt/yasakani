@@ -109,8 +109,15 @@ struct Q4MoeLnordShared {
   const float*    sh_g      = nullptr; // [T] precomputed sigmoid(dot(x, sh_gate))
 };
 
+class Q4SteerEngine;
+
 // Optional Fused MLP HC Combine + Next Attn HC Norm (eliminates d_y_ round-trip + mlp HC_comb launch!)
 struct Q4MoeLnordHcDesc {
+  struct {
+    const Q4SteerEngine* engine;
+    int layer;
+    float* y;  // [T, 2048] scratch between expert reduction and HC
+  } steer{};
   float*       H           = nullptr;  // [T, 4, 2048] updated in-place: H += inj4 * y
   const float* inj4        = nullptr;  // [T, 4]
   const float* next_w1p    = nullptr;  // [4, 2048] (nullptr -> skip next norm)
