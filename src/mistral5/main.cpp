@@ -21,7 +21,8 @@ namespace fs = std::filesystem;
 
 struct Options {
     std::string model, prompt, log, kv = "int8";
-    bool server = false, inspect = false, tokenize = false, frozen = false;
+    std::vector<std::string> images;
+    bool server = false, inspect = false, tokenize = false, frozen = false, vision = false;
     int context = 32768, limit = 512, workers = 0;
 };
 
@@ -33,11 +34,13 @@ Options parse(int argc, char** argv) {
         else if (key == "--diag-tier-frozen") o.frozen = true;
         else if (key == "--gpu-plan") o.inspect = true;
         else if (key == "--tokenize") o.tokenize = true;
+        else if (key == "--vision") o.vision = true;
         else {
             if (++i == argc) throw std::invalid_argument("missing value for " + key);
             const std::string value = argv[i];
             if (key == "--model") o.model = value;
             else if (key == "--prompt") o.prompt = value;
+            else if (key == "--image") o.images.push_back(value);
             else if (key == "--draft-log") o.log = value;
             else if (key == "--max-context") o.context = number<int>(value);
             else if (key == "--max-new") o.limit = number<int>(value);
@@ -48,6 +51,10 @@ Options parse(int argc, char** argv) {
     }
     if (o.model.empty() || (!o.inspect && (o.server == !o.prompt.empty() || (o.server && o.tokenize))))
         throw std::invalid_argument("use --model PACK and either --prompt TEXT [--tokenize] or --serve");
+    if (!o.images.empty() && (!o.vision || o.server || o.inspect))
+        throw std::invalid_argument("--image requires --vision and --prompt");
+    if (o.images.size() > max_images)
+        throw std::invalid_argument("at most 4 --image files are supported");
     if ((o.kv != "int8" && o.kv != "fp8") || o.context < 1024 || o.context > 1048576 ||
         o.limit < 1 || o.workers < 0 || o.workers > 256)
         throw std::invalid_argument("invalid KV format, context, token limit or worker count");
@@ -63,9 +70,11 @@ std::string section(const basalt::core::ModelFile& file, const char* name) {
 
 class Text {
     basalt::program::Tokenizer codec_;
+    std::string img_pad_;
 public:
     Token eos;
-    Text(const basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter) {
+    Token img = -1;
+    Text(const basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter, bool vision) {
         const auto pre = adapter.pretokenizer();
         codec_.set_pretokenize(pre.split);
         codec_.set_ignore_merges(pre.ignore_merges);
@@ -77,12 +86,21 @@ public:
         if (!codec_.encode("</s>", true, {}, {}, end, err) || end.size() != 1 || !codec_.is_special(end.front()))
             throw std::runtime_error("no single end-of-turn token");
         eos = end.front();
+        if (vision) {
+            img_pad_ = adapter.token_names().image_pad;
+            std::vector<Token> imgs;
+            if (img_pad_.empty() || !codec_.encode(img_pad_, true, {}, {}, imgs, err) ||
+                imgs.size() != 1 || !codec_.is_special(imgs.front()))
+                throw std::runtime_error("no single image placeholder token");
+            img = imgs.front();
+        }
     }
     int size() const { return static_cast<int>(codec_.vocab_size()); }
-    std::vector<Token> chat(const std::string& body) {
+    std::vector<Token> chat(const std::string& body, size_t n_images = 0) {
         std::vector<Token> ids;
         std::string err;
-        const std::string prefix = "<s>[INST]";
+        std::string prefix = "<s>[INST]";
+        for (size_t i = 0; i < n_images; ++i) prefix += img_pad_;
         const auto end = prefix.size() + body.size();
         if (!codec_.encode(prefix + body + "[/INST]", true, {{prefix.size(), end}},
                            {prefix.size(), end}, ids, err)) throw std::runtime_error(err);
@@ -119,6 +137,7 @@ void load(const Options& o, const basalt::model::ModelAdapter& adapter, basalt::
     req.kv = o.kv;
     req.spec = 4;
     req.draft = true;
+    req.vision = o.vision;
     req.diag_tier_frozen = o.frozen;
     req.pool_workers = o.workers;
     req.profile_dir = (data / "profiles").string();
@@ -147,11 +166,27 @@ int run(const Options& o) {
                     adapter->arch(), id.model.c_str(), id.quant.c_str());
         return 0;
     }
-    Text text(file, *adapter);
+    Text text(file, *adapter, o.vision);
     Request request;
     if (!o.server) {
-        request.prompt = text.chat(o.prompt);
+        request.prompt = text.chat(o.prompt, o.images.size());
         request.limit = o.limit;
+        if (!o.images.empty()) {
+            std::vector<size_t> offsets;
+            for (size_t i = 0; i < request.prompt.size(); ++i) {
+                if (request.prompt[i] == text.img) offsets.push_back(i);
+            }
+            if (offsets.size() != o.images.size())
+                throw std::runtime_error("image placeholder count mismatch");
+            size_t total_bytes = 0;
+            request.images.reserve(o.images.size());
+            for (size_t i = 0; i < o.images.size(); ++i) {
+                auto bytes = read_image_file(o.images[i], max_image_bytes - total_bytes);
+                total_bytes += bytes.size();
+                request.images.push_back({offsets[i], std::move(bytes)});
+            }
+            validate_request_images(request.prompt, request.images, o.vision, text.img);
+        }
         if (o.tokenize) {
             for (size_t i = 0; i < request.prompt.size(); ++i)
                 std::printf("%s%d", i ? "," : "", request.prompt[i]);
@@ -161,16 +196,20 @@ int run(const Options& o) {
     }
     basalt::model::Started started;
     load(o, *adapter, started);
-    if (started.model->desc().n_vocab != text.size()) throw std::runtime_error("model/tokenizer size mismatch");
+    const auto desc = started.model->desc();
+    if (desc.n_vocab != text.size()) throw std::runtime_error("model/tokenizer size mismatch");
+    if (o.vision && desc.n_embd <= 0) throw std::runtime_error("invalid model embedding width");
     const auto close = [](FILE* file) { std::fclose(file); };
     std::unique_ptr<FILE, decltype(close)> log(nullptr, close);
     if (!o.log.empty()) {
         log.reset(std::fopen(o.log.c_str(), "wx"));
         if (!log) throw std::runtime_error("cannot create draft log: " + o.log);
     }
-    Engine engine{*started.sessions.front(), o.context, text.eos, log.get()};
-    std::fprintf(stderr, "YASAKANI Nano: %s, %s KV, %d context, %d verify rows\n",
-                 id.quant.c_str(), o.kv.c_str(), engine.context, engine.session.max_verify_window());
+    Engine engine{*started.sessions.front(), o.context, text.eos, log.get(),
+                  o.vision, text.img, static_cast<int>(desc.n_embd)};
+    std::fprintf(stderr, "YASAKANI Nano: %s, %s KV, %d context, %d verify rows%s\n",
+                 id.quant.c_str(), o.kv.c_str(), engine.context, engine.session.max_verify_window(),
+                 engine.vision ? ", vision" : "");
     if (o.server) {
         std::string bus;
         if (!basalt::core::device_pci_bus_id(0, bus)) throw std::runtime_error("GPU bus unavailable");
@@ -186,8 +225,8 @@ int run(const Options& o) {
 
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::puts("yskn_nano --model PACK (--prompt TEXT [--tokenize] [--max-new N] | --serve)\n"
-                  "          [--max-context N] [--kv int8|fp8] [--gpu 0] [--workers N] [--draft-log FILE]\n"
+        std::puts("yskn_nano --model PACK (--prompt TEXT [--image FILE ...] [--tokenize] [--max-new N] | --serve)\n"
+                  "          [--vision] [--max-context N] [--kv int8|fp8] [--gpu 0] [--workers N] [--draft-log FILE]\n"
                   "          [--diag-tier-frozen]  fix expert placement for numerical parity checks");
         return 0;
     }

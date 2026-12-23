@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "window.hpp"
+#include "vision.hpp"
 #include "basalt/model/adapter.hpp"
 #include <cstdio>
 #include <functional>
@@ -9,6 +9,7 @@
 namespace yskn::nano {
 struct Request {
     std::vector<Token> prompt;
+    std::vector<ImageInput> images;
     int limit = 512;
     basalt::kernels::SamplerParams sampling{};
     Request() { sampling.greedy = true; sampling.temperature = 0; }
@@ -19,10 +20,14 @@ struct Engine {
     int context;
     Token eos;
     FILE* log;
+    bool vision = false;
+    Token img_token = -1;
+    int n_embd = 0;
 };
 
 struct Result {
     int generated = 0, accepted = 0, offered = 0, windows = 0, lookup = 0;
+    size_t prompt_tokens = 0;
     double prefill_ms = 0, decode_ms = 0;
     bool stopped = false;
     basalt::model::ModelSession::ExpertCounts counts{};
