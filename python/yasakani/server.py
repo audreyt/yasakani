@@ -259,6 +259,7 @@ class ServerConfig:
         self.host, self.port, self.api_key, self.model_id = host, int(port), api_key, model_id
         self.default_max_tokens, self.max_tokens_cap = int(default_max_tokens), max_tokens_cap
         self.hf_inkling2 = bool(hf_inkling2)               # the Inkling-2 engine of #28 (a folder without yasakani.json)
+        self.qwen4: bool = bool(qwen4)
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         self.default_seed = None if default_seed is None else int(default_seed)
         self.steer_specs: Tuple[str, ...] = tuple(str(x) for x in (steer_specs or ()))
@@ -277,7 +278,7 @@ class ServerConfig:
         self.loop_passes = 1                              # Looped Qwen3.8 passes (1 = off, 2..3 = active)
         self.loop_omega = 0.0                             # LoopCD-Hidden weight
         self.loop_think_only = True                       # LoopCD gated to <think>...</think> only
-        if qwen4:
+        if self.qwen4:
             from .qwen4_runner import configure_server_config
             configure_server_config(self)
 
