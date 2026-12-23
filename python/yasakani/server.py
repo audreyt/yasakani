@@ -33,6 +33,7 @@ import hmac
 import json
 import math
 import os
+import re
 import select
 import socket
 import sys
@@ -288,10 +289,63 @@ class ServerConfig:
         return not self.hf_inkling2
 
 
+# Where coding agents put their conversation id, first match wins: headers (Pi, OpenCode, Codex, Claude Code), then body fields.
+SESSION_HEADERS = ("x-session-id", "session_id", "session-id", "x-session-affinity", "x-claude-code-session-id")
+_SAFE_ID = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
+
+
+def _clean_id(value) -> Optional[str]:
+    """A client id as logged: kept as sent when short and plain, else ``h:`` plus 16 hex of its SHA-256; None if empty."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if _SAFE_ID.fullmatch(value):
+        return value
+    return "h:" + hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def session_ident(headers, body) -> tuple:
+    """``(session, source, parent_session)`` from what the client sent, whatever the agent: the session-id headers in
+    SESSION_HEADERS order, then the body's ``prompt_cache_key``, then the ``_session_<id>`` part of Anthropic
+    ``metadata.user_id``.  ``parent_session`` comes from ``x-parent-session-id`` (OpenCode subagents)."""
+    sid = src = None
+    for name in SESSION_HEADERS:
+        sid = _clean_id(headers.get(name))
+        if sid is not None:
+            src = name
+            break
+    if sid is None and isinstance(body, dict):
+        sid = _clean_id(body.get("prompt_cache_key"))
+        if sid is not None:
+            src = "prompt_cache_key"
+        else:
+            meta = body.get("metadata")
+            uid = meta.get("user_id") if isinstance(meta, dict) else None
+            if isinstance(uid, str) and "_session_" in uid:
+                sid = _clean_id(uid.rsplit("_session_", 1)[1])
+                src = "metadata.user_id" if sid is not None else None
+    return sid, src, _clean_id(headers.get("x-parent-session-id"))
+
+
+def conversation_hash(messages) -> Optional[str]:
+    """16 hex of the SHA-256 of the conversation's start (its messages up to the first user message): the same for every
+    turn of one conversation, whatever the client, until the client rewrites that start (a compaction).  None: no messages."""
+    if not messages:
+        return None
+    head = []
+    for m in messages:
+        head.append(m)
+        if isinstance(m, dict) and m.get("role") == "user":
+            break
+    blob = json.dumps(head, sort_keys=True, ensure_ascii=False, default=lambda o: "<%s>" % type(o).__name__)
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 class RequestLog:
     """Opt-in per-request telemetry: with ``YASAKANI_REQUEST_LOG=1`` every chat request writes one ``yasakani-request {json}``
-    line to stderr after its answer (counts and timings including ttft_ms and loop_guard counts: never prompt text, headers,
-    keys or the client address).  Off (unset or 0) it writes nothing."""
+    line to stderr after its answer (counts and timings including ttft_ms and loop_guard counts, plus the client's session id
+    and a hash of the conversation start: never prompt text, other headers, keys or the client address).  Off (unset or 0)
+    it writes nothing."""
 
     CONV_CACHE_KEYS = ("saves", "restores", "exact_hits", "tokens_avoided", "dropped")
 
@@ -325,6 +379,10 @@ class RequestRecord:
         self._cc0 = conv_cache_status
         self._write_lock = write_lock
         self.outcome: Optional[str] = None                 # set on the way: "rejected" or "client_gone"
+        self.session: Optional[str] = None                 # session_ident(): the client's conversation id and where it came from
+        self.session_src: Optional[str] = None
+        self.parent_session: Optional[str] = None
+        self.conv: Optional[str] = None                    # conversation_hash() of the parsed request
 
     def locked(self) -> None:
         if self._locked is None:
@@ -357,6 +415,7 @@ class RequestRecord:
             completion_tokens=num(u and int(u.completion_tokens)), reasoning_tokens=num(u and int(u.reasoning_tokens)),
             total_ms=round((time.monotonic() - self._t0) * 1000.0, 1), status=status, finish=num(u and u.finish),
             stream=bool(stream), conv_cache=cc, ttft_ms=ttft, loop_guard=guard,
+            session=self.session, session_src=self.session_src, parent_session=self.parent_session, conv=self.conv,
         )
 
     def emit(self, status: str, conv_cache_status: Optional[dict], *, stream: bool) -> None:
@@ -1127,6 +1186,8 @@ def make_handler(state: ApiState):
             body = None
             try:
                 body = self._parse_json_body(runner, raw_body)
+                if self._rl is not None:
+                    self._rl.session, self._rl.session_src, self._rl.parent_session = session_ident(self.headers, body)
                 if body is None:
                     return
                 try:
@@ -1143,6 +1204,8 @@ def make_handler(state: ApiState):
                     code = getattr(ex, "status_code", 400)
                     kind = "not_found_error" if code == 404 else "invalid_request_error"
                     return self._error(code, str(ex), kind, err_code=getattr(ex, "code", None))
+                if self._rl is not None:
+                    self._rl.conv = conversation_hash(params.messages)
                 outcome = None
                 errored = not self._chat(runner, body, params, resp_ctx=resp_ctx, anthropic_opts=anthropic_opts)
             finally:

@@ -23,7 +23,9 @@ from yasakani.server import ApiState, ServerConfig, bind
 PREFIX = "yasakani-request "
 SECRET = "PROMPT-TEXT-MUST-NOT-BE-LOGGED"
 KEYS = {"id", "t", "wait_ms", "prompt_tokens", "cached_tokens", "new_tokens", "prefill_ms", "gen_ms",
-        "completion_tokens", "reasoning_tokens", "total_ms", "status", "finish", "stream", "conv_cache", "ttft_ms", "loop_guard"}
+        "completion_tokens", "reasoning_tokens", "total_ms", "status", "finish", "stream", "conv_cache", "ttft_ms", "loop_guard",
+        "session", "session_src", "parent_session", "conv"}
+IDS = ["session", "session_src", "parent_session", "conv"]
 
 
 class RequestLogTests(unittest.TestCase):
@@ -59,11 +61,11 @@ class RequestLogTests(unittest.TestCase):
             self.tmp.cleanup()
             self.httpd = None
 
-    def post(self, path, body):
+    def post(self, path, body, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         self.addCleanup(conn.close)
         conn.request("POST", path, body=json.dumps(body).encode("utf-8"),
-                     headers={"Host": f"127.0.0.1:{self.port}", "Content-Type": "application/json"})
+                     headers={"Host": f"127.0.0.1:{self.port}", "Content-Type": "application/json", **(headers or {})})
         resp = conn.getresponse()
         return resp.status, resp.read()
 
@@ -76,12 +78,13 @@ class RequestLogTests(unittest.TestCase):
                 return [json.loads(ln[len(PREFIX):]) for ln in got]
             time.sleep(0.02)
 
-    def chat(self, stream=False, path="/v1/messages"):
+    def chat(self, stream=False, path="/v1/messages", headers=None, messages=None, extra=None):
         self.stub.push(self.fmt.encode("Hello there").tolist() + [EOS])
-        body = {"model": "m", "max_tokens": 64, "messages": [{"role": "user", "content": SECRET}]}
+        body = {"model": "m", "max_tokens": 64, "messages": messages or [{"role": "user", "content": SECRET}]}
+        body.update(extra or {})
         if stream:
             body["stream"] = True
-        return self.post(path, body)
+        return self.post(path, body, headers)
 
     def test_off_by_default_writes_nothing(self):
         self.start(None)
@@ -116,7 +119,11 @@ class RequestLogTests(unittest.TestCase):
         self.assertGreaterEqual(rec["wait_ms"], 0)
         self.assertGreaterEqual(rec["ttft_ms"], rec["wait_ms"])
         self.assertIsNone(rec["loop_guard"])
-        self.assertEqual(list(rec)[-2:], ["ttft_ms", "loop_guard"])
+        self.assertEqual(list(rec)[-6:], ["ttft_ms", "loop_guard"] + IDS)
+        self.assertIsNone(rec["session"])
+        self.assertIsNone(rec["session_src"])
+        self.assertIsNone(rec["parent_session"])
+        self.assertRegex(rec["conv"], r"^[0-9a-f]{16}$")
         self.assertGreaterEqual(rec["total_ms"], rec["wait_ms"])
         self.assertLessEqual(abs(rec["t"] - time.time()), 30)
         self.assertNotIn(SECRET, self.err.getvalue())
@@ -130,6 +137,25 @@ class RequestLogTests(unittest.TestCase):
         self.assertTrue(recs[0]["stream"])
         self.assertEqual([r["status"] for r in recs], ["ok", "ok"])
 
+    def test_session_headers_and_conversation_hash(self):
+        self.start("1")
+        first = [{"role": "user", "content": SECRET}]
+        later = first + [{"role": "assistant", "content": "Hello there"}, {"role": "user", "content": "go on"}]
+        other = [{"role": "user", "content": SECRET + " other"}]
+        hdr = {"x-session-id": "019b2f3a-77aa-7bcd-9e00-0123456789ab", "x-parent-session-id": "019b2f00-parent"}
+        self.assertEqual(self.chat(path="/v1/chat/completions", headers=hdr, messages=first)[0], 200)
+        self.assertEqual(self.chat(path="/v1/chat/completions", headers=hdr, messages=later)[0], 200)
+        self.assertEqual(self.chat(path="/v1/chat/completions", messages=other,
+                                   extra={"prompt_cache_key": "opencode-ses_42"})[0], 200)
+        recs = self.lines(3)
+        self.assertEqual([r["session"] for r in recs],
+                         ["019b2f3a-77aa-7bcd-9e00-0123456789ab"] * 2 + ["opencode-ses_42"])
+        self.assertEqual([r["session_src"] for r in recs], ["x-session-id", "x-session-id", "prompt_cache_key"])
+        self.assertEqual([r["parent_session"] for r in recs], ["019b2f00-parent", "019b2f00-parent", None])
+        self.assertEqual(recs[0]["conv"], recs[1]["conv"])           # same start of the conversation, later turn
+        self.assertNotEqual(recs[0]["conv"], recs[2]["conv"])
+        self.assertNotIn(SECRET, self.err.getvalue())
+
     def test_rejected_request_still_logged(self):
         self.start("1")
         status, _ = self.post("/v1/messages", {"model": "m", "max_tokens": 64})   # no messages
@@ -141,6 +167,60 @@ class RequestLogTests(unittest.TestCase):
         self.assertIsNone(recs[0]["wait_ms"])
         self.assertIsNone(recs[0]["ttft_ms"])
         self.assertIsNone(recs[0]["loop_guard"])
+        self.assertIsNone(recs[0]["conv"])
+
+
+class SessionIdentTests(unittest.TestCase):
+    """Client session ids from the headers and fields that coding agents send, whichever agent it is."""
+
+    def ident(self, headers=None, body=None):
+        return ysrv.session_ident(headers or {}, body or {})
+
+    def test_each_agent_source(self):
+        cases = [
+            ({"x-session-id": "s1"}, {}, ("s1", "x-session-id")),                       # Pi (openrouter format), OpenCode
+            ({"session_id": "s2"}, {}, ("s2", "session_id")),                           # Codex, Pi (openai format)
+            ({"session-id": "s3"}, {}, ("s3", "session-id")),
+            ({"x-session-affinity": "s4"}, {}, ("s4", "x-session-affinity")),           # Pi, OpenCode
+            ({"x-claude-code-session-id": "s5"}, {}, ("s5", "x-claude-code-session-id")),
+            ({}, {"prompt_cache_key": "s6"}, ("s6", "prompt_cache_key")),
+            ({}, {"metadata": {"user_id": "user_ab12_account_cd34_session_5f6e-77"}}, ("5f6e-77", "metadata.user_id")),
+            ({}, {"metadata": {"user_id": "plain-user"}}, (None, None)),
+            ({}, {}, (None, None)),
+        ]
+        for headers, body, want in cases:
+            with self.subTest(headers=headers, body=body):
+                self.assertEqual(self.ident(headers, body)[:2], want)
+
+    def test_header_wins_over_body_and_parent(self):
+        sid, src, parent = self.ident({"x-session-affinity": "h", "x-parent-session-id": "p"}, {"prompt_cache_key": "b"})
+        self.assertEqual((sid, src, parent), ("h", "x-session-affinity", "p"))
+
+    def test_unsafe_or_long_values_are_hashed(self):
+        for raw in ("has spaces " + SECRET, "x" * 129, "tab\tvalue"):
+            with self.subTest(raw=raw):
+                sid, src, _ = self.ident({"x-session-id": raw})
+                self.assertRegex(sid, r"^h:[0-9a-f]{16}$")
+                self.assertEqual(src, "x-session-id")
+                self.assertEqual(sid, self.ident({"x-session-id": raw})[0])     # stable
+        self.assertEqual(self.ident({"x-session-id": "x" * 128})[0], "x" * 128)
+
+    def test_empty_values_are_skipped(self):
+        self.assertEqual(self.ident({"x-session-id": "  ", "session_id": "s"})[:2], ("s", "session_id"))
+        self.assertEqual(self.ident({}, {"prompt_cache_key": 7})[:2], (None, None))
+
+    def test_conversation_hash(self):
+        sys_msg = {"role": "system", "content": "rules"}
+        a = ysrv.conversation_hash([sys_msg, {"role": "user", "content": "task"}])
+        b = ysrv.conversation_hash([sys_msg, {"role": "user", "content": "task"},
+                                    {"role": "assistant", "content": "x"}, {"role": "user", "content": "y"}])
+        self.assertRegex(a, r"^[0-9a-f]{16}$")
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, ysrv.conversation_hash([{"role": "system", "content": "other"},
+                                                       {"role": "user", "content": "task"}]))
+        self.assertIsNone(ysrv.conversation_hash([]))
+        self.assertRegex(ysrv.conversation_hash([{"role": "user", "content": [{"type": "image", "data": object()}]}]),
+                         r"^[0-9a-f]{16}$")
 
 
 class RequestRecordUnitTests(unittest.TestCase):
