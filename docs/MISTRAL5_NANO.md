@@ -27,9 +27,8 @@ test "$(git -C "$CORE" rev-parse HEAD)" = e013a79b3a598630784c716f058a0db1185e9f
 export CC=gcc-15 CXX=g++-15 CUDAHOSTCXX=g++-15 CUDACXX=$(command -v nvcc)
 cmake -S . -B build-nano -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=120 -DYSKN_MISTRAL5_CORE="$CORE"
-cmake --build build-nano --target yskn_nano test_nano_window test_nano_runtime -j 10
+cmake --build build-nano --target yskn_nano test_nano_window -j 10
 build-nano/src/mistral5/test_nano_window
-build-nano/src/mistral5/test_nano_runtime
 ```
 
 Keep `bin/`, `data/`, `LICENSE.basalt` and `NOTICES.basalt` together under the build or installation root.
@@ -49,8 +48,8 @@ The single-turn CLI uses `<s>[INST]...[/INST]`, greedy decoding and a 512-token 
 prints its IDs without starting the model. `--serve` is a local standard-input protocol, not an HTTP listener.
 Wait for `READY`, then send `GEN 32 temperature=0 top_p=0.95 top_k=20 seed=1 1,3,14603,1460,1032,2984,9314,1032,2130,1063,4`
 followed by a newline. Read `T` lines through `DONE` or `ERR`. Send `QUIT` to exit. Nonzero temperatures require
-a seed and `top_k` from 1 to 64. See [session controls](MISTRAL5_SESSIONS.md) for optional KV limits,
-expert lending and a single exact text-prefix checkpoint. The measurements below predate these options.
+a seed and `top_k` from 1 to 64. See [vision input](MISTRAL5_VISION.md) for opt-in `--vision`, `--image`
+and `img=<offset>:<hex>` multimodal requests. No tool, multi-slot or conversation-cache interface is implemented here.
 
 ## Compare
 

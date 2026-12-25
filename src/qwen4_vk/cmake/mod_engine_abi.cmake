@@ -52,8 +52,10 @@ if(EXISTS "${Q4_VK_ROOT}/tests/test_engine_abi.cpp")
     SOURCES
       "${Q4_VK_ROOT}/tests/test_engine_abi.cpp"
       ${_q4_vk_mod4_srcs}
+      ${Q4_VK_VISION_SRCS}
     SHADERS
       "${Q4_VK_ROOT}/shaders/smoke_common.comp"
+      ${Q4_VK_VISION_SHADERS}
     LABELS engine_abi)
   target_compile_definitions(test_engine_abi PRIVATE YSKN_Q4_BUILD)
   set_tests_properties(test_engine_abi PROPERTIES TIMEOUT 120)

@@ -844,7 +844,7 @@ void test_all_abi_symbols_and_build_info() {
   CHECK(bi == yskn_q4_vk::kQ4VkBuildInfo);
   CHECK(bi.find("backend=vulkan") != std::string::npos);
   CHECK(bi.find("driver=honeykrisp") != std::string::npos);
-  CHECK(bi.find("vision=0") != std::string::npos);
+  CHECK(bi.find("vision=1") != std::string::npos);
   CHECK(bi.find("spec_sample=1") != std::string::npos);
   CHECK(bi.find("suppress=1") != std::string::npos);
   CHECK(bi.find("steer=1") != std::string::npos);
@@ -1129,26 +1129,50 @@ void test_core_engine_state_suppress_spec_steer_multimodal() {
   CHECK(yskn_q4_set_loop_omega(e, 0.15f) == YSKN_Q4_ERR_UNSUPPORTED);
   CHECK(yskn_q4_set_loop_omega(e, std::numeric_limits<float>::quiet_NaN()) == YSKN_Q4_ERR_INVALID_ARG);
 
-  // 9. Vision Phase-A stubs & 3D MRoPE multimodal prefill
+  // 9. Native Vulkan Vision Tower ABI checks & 3D MRoPE multimodal prefill
   CHECK(yskn_q4_vision_loaded(e) == 0);
   CHECK(yskn_q4_vision_vram_bytes(e) == 0u);
-  CHECK(yskn_q4_load_vision(e, "vision.yskn") == YSKN_Q4_ERR_UNSUPPORTED);
+  CHECK(yskn_q4_load_vision(e, "/nonexistent/missing_vision.yskn") == YSKN_Q4_ERR_IO);
+  CHECK(yskn_q4_vision_loaded(e) == 0);
+  CHECK(yskn_q4_vision_vram_bytes(e) == 0u);
   CHECK(yskn_q4_unload_vision(e) == YSKN_Q4_OK);
   float dummy_patch[16] = {};
   uint8_t dummy_rgb[16] = {};
   uint16_t dummy_out[2048] = {};
   int32_t dummy_ntok = 0;
-  CHECK(yskn_q4_encode_image_patches(e, dummy_patch, 1, 2, 2, dummy_out, 1, &dummy_ntok) == YSKN_Q4_ERR_UNSUPPORTED);
-  CHECK(yskn_q4_encode_rgb_u8(e, dummy_rgb, 1, 32, 32, dummy_out, 1, &dummy_ntok) == YSKN_Q4_ERR_UNSUPPORTED);
+  // Encoding before load_vision fails cleanly (never succeeds silently); odd dims rejected with INVALID_ARG
+  CHECK(yskn_q4_encode_image_patches(e, dummy_patch, 1, 2, 2, dummy_out, 1, &dummy_ntok) != YSKN_Q4_OK);
+  CHECK(yskn_q4_encode_rgb_u8(e, dummy_rgb, 1, 32, 32, dummy_out, 1, &dummy_ntok) != YSKN_Q4_OK);
+  CHECK(yskn_q4_encode_image_patches(e, nullptr, 1, 2, 2, dummy_out, 1, &dummy_ntok) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(yskn_q4_encode_rgb_u8(e, nullptr, 1, 32, 32, dummy_out, 1, &dummy_ntok) == YSKN_Q4_ERR_INVALID_ARG);
 
   // Multimodal prefill with 1 image (1x4x4 -> 4 merged tokens of <|image_pad|>=248056)
   CHECK(yskn_q4_reset(e) == YSKN_Q4_OK);
   const int32_t mm_ids[6] = {10, 248056, 248056, 248056, 248056, 11};
   const int32_t img_grid[3] = {1, 4, 4};
   std::vector<uint16_t> vis_emb(4u * yskn_q4_vk::kH, yskn_q4_vk::q4_vk_f32_to_bf16(1.5f));
+  // Malformed multimodal args rejected cleanly
+  CHECK(yskn_q4_prefill_multimodal(e, mm_ids, 6, nullptr, 4, img_grid, 1, nullptr, 0, &next_tok) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(yskn_q4_prefill_multimodal(e, mm_ids, 6, vis_emb.data(), 4, nullptr, 1, nullptr, 0, &next_tok) == YSKN_Q4_ERR_INVALID_ARG);
+  const int32_t bad_grid[3] = {1, 3, 4};
+  CHECK(yskn_q4_prefill_multimodal(e, mm_ids, 6, vis_emb.data(), 4, bad_grid, 1, nullptr, 0, &next_tok) == YSKN_Q4_ERR_INVALID_ARG);
   CHECK(yskn_q4_prefill_multimodal(e, mm_ids, 6, vis_emb.data(), 4, img_grid, 1, nullptr, 0, &next_tok) == YSKN_Q4_OK);
   CHECK(yskn_q4_position(e) == 6);
   CHECK(g_mock.vision_inject_calls == 1);
+  // state_save must refuse live multimodal state (even for 1-token image where rope_delta == 0)
+  uint64_t sb_n = 0;
+  CHECK(yskn_q4_state_bytes(e, &sb_n) == YSKN_Q4_OK);
+  std::vector<uint8_t> sb_buf(static_cast<size_t>(sb_n));
+  uint64_t sb_written = 0;
+  CHECK(yskn_q4_state_save(e, sb_buf.data(), sb_buf.size(), &sb_written) == YSKN_Q4_ERR_INVALID_ARG);
+  // Also test 1x2x2 image (rope_delta == 0) still refuses state_save
+  CHECK(yskn_q4_reset(e) == YSKN_Q4_OK);
+  const int32_t mm_ids_1[3] = {10, 248056, 11};
+  const int32_t img_grid_1[3] = {1, 2, 2};
+  CHECK(yskn_q4_prefill_multimodal(e, mm_ids_1, 3, vis_emb.data(), 1, img_grid_1, 1, nullptr, 0, &next_tok) == YSKN_Q4_OK);
+  CHECK(yskn_q4_state_bytes(e, &sb_n) == YSKN_Q4_OK);
+  sb_buf.resize(static_cast<size_t>(sb_n));
+  CHECK(yskn_q4_state_save(e, sb_buf.data(), sb_buf.size(), &sb_written) == YSKN_Q4_ERR_INVALID_ARG);
 
   // 10. Selfcheck
   int32_t gen_ids[4] = {};

@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Vision K2: FP32 LayerNorm (H = 1152, eps = 1e-6) -> packed BF16 output.
+// Matches `k_layernorm_1152` (src/qwen4/q4_vision.cu:321-334) bit-for-bit.
+// Grid: (S, 1, 1), Local: 288 (9 subgroups x 32, 4 channels/thread). Static SMEM: 128 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 288) in;
+
+layout(std430, binding = 0) readonly  buffer InX  { vec4  X[]; };
+layout(std430, binding = 1) readonly  buffer InW  { uvec2 W[]; };
+layout(std430, binding = 2) readonly  buffer InB  { uvec2 B[]; };
+layout(std430, binding = 3) writeonly buffer OutY { uvec2 Y[]; };
+
+layout(push_constant) uniform Push {
+  uint  S;
+  float eps;
+} pc;
+
+shared float sh[32];
+
+float block_sum(float v) {
+  float sv = subgroupAdd(v);
+  if (gl_SubgroupInvocationID == 0u) sh[gl_SubgroupID] = sv;
+  barrier();
+  float tot = 0.0;
+  for (uint k = 0u; k < gl_NumSubgroups; ++k) {
+    tot += sh[k];
+  }
+  barrier();
+  return tot;
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;  // 0..287
+  if (r >= pc.S) return;
+
+  vec4 v = X[r * 288u + tid];
+  float mean = block_sum((v.x + v.y) + (v.z + v.w)) * (1.0 / 1152.0);
+  vec4 a = v - vec4(mean);
+  float var = block_sum((a.x * a.x + a.y * a.y) + (a.z * a.z + a.w * a.w)) * (1.0 / 1152.0);
+  float rs = inversesqrt(var + pc.eps);
+
+  uvec2 wu = W[tid];
+  uvec2 bu = B[tid];
+  vec4 wf = vec4(unpack_bf16x2(wu.x), unpack_bf16x2(wu.y));
+  vec4 bf = vec4(unpack_bf16x2(bu.x), unpack_bf16x2(bu.y));
+  vec4 y = a * rs * wf + bf;
+
+  Y[r * 288u + tid] = uvec2(pack_bf16x2(y.x, y.y), pack_bf16x2(y.z, y.w));
+}

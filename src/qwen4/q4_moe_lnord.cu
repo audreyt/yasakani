@@ -7,6 +7,7 @@
 //   - Direct eid indirection for M=1, expert-grouped TC reuse for M=8 & Prefill
 // ============================================================================
 #include "q4_moe_lnord.cuh"
+#include "q4_steer.hpp"
 #include "q4_quant_dev.cuh"
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -4267,48 +4268,12 @@ k_q4_moe_lnord_w2_shq8_m1_hip(
 }
 #endif
 
-// ---- Cooperative 16-Warp float4 1-CTA/Token Combine + 1x FWHT + Parallel 4-Stream HC + Next RMSNorm! ----
-//   - ALL 16 warps preload H & next_w1p in float4 (4x fewer LDG instructions) BEFORE q4_pdl_wait()!
-//   - ALL 16 warps cooperatively load pair_out in float4 (2-3 slots/warp -> 4x parallelism, 12x fewer LDGs!)
-//   - ONLY s==0 runs lno_wfwht512 ONCE (4x less FWHT!) & adds optional sh_g*sh_out_unrot!
-//   - ALL 16 warps run float4 H update + RMSNorm + 8-lane sub-warp zero-pack-shfl Q8_32 quant IN PARALLEL!
-template <int N_SLOTS, bool NeedQ8, bool UsePDL>
-__global__ void __launch_bounds__(512, 1)
-k_q4_moe_lnord_combine_hc_norm(
-    const float* pair_out,                 // [T, N_SLOTS, 2048] (mutable!)
-    const int8_t* __restrict__ sg_out_w2,  // [2048] or nullptr
-    const float* sh_out_unrot,             // [T, 2048] optional unrotated shared expert output (mutable!)
-    const float* sh_g_unrot,               // [T] optional sigmoid gate for sh_out_unrot (mutable!)
-    float* H, const float* inj4, const float* __restrict__ next_w1p,
-    float* __restrict__ Hn_next, __half* __restrict__ Hn_h_next,
-    int32_t* __restrict__ Hn_qx_next, float* __restrict__ Hn_xsc_next, float eps) {
-  __shared__ __align__(16) float s_part[4][2048];  // 32 KiB SMEM: cooperative pair_out partial + reused s_y!
-  __shared__ float s_ss[4][4];
-  const int t    = static_cast<int>(blockIdx.x);
-  const int tid  = threadIdx.x;     // 0..511 (16 warps)
-  const int warp = tid >> 5;        // 0..15
-  const int s    = warp >> 2;       // 0..3 (HC stream)
-  const int g    = warp & 3;        // 0..3 (H512 group)
-  const int lane = tid & 31;
-
-  // Preload ALL 4 streams' H, next_w1p, and inj4 in float4 IN PARALLEL BEFORE PDL wait!
-  const float4* wp4 = next_w1p ? reinterpret_cast<const float4*>(next_w1p + static_cast<size_t>(s) * 2048 + g * 512) : nullptr;
-  float4* hs4       = reinterpret_cast<float4*>(H + (static_cast<size_t>(t) * 4 + s) * 2048 + g * 512);
-  const float alpha = UsePDL ? lb_ldcg_f32(inj4 + static_cast<size_t>(t) * 4 + s)
-                             : lb_ldca_f32(inj4 + static_cast<size_t>(t) * 4 + s);
-  const float shg = (s == 0 && sh_out_unrot)
-                        ? (sh_g_unrot ? (UsePDL ? lb_ldcg_f32(sh_g_unrot + t) : lb_ldca_f32(sh_g_unrot + t)) : 1.0f)
-                        : 0.0f;
-  float4 hv4[4], wv4[4];
-  #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int idx = lane + 32 * i;
-    hv4[i] = UsePDL ? lb_ldcg_f4(hs4 + idx) : lb_ldca_f4(hs4 + idx);
-    wv4[i] = wp4 ? lb_ldro_f4(wp4 + idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  }
-  const uint32_t sg_mask = (s == 0 && sg_out_w2) ? lb_load_sign16_mask(sg_out_w2 + g * 512, lane) : 0u;
-  if constexpr (UsePDL) lb_pdl_wait();
-
+// Keep the reduction tree and shared-expert FMA identical with and without steering.
+template <int N_SLOTS>
+__device__ __forceinline__ void lno_reduce_ffn(
+    float (*s_part)[2048], const float* pair_out, const int8_t* sg_out_w2,
+    const float* sh_out_unrot, float shg, uint32_t sg_mask, int t, int s, int g, int lane) {
+  static_assert(N_SLOTS == 8 || N_SLOTS == 9);
   // Step 1a: ALL 16 warps cooperatively load & sum pair_out in float4 (2-3 slots/warp -> 4x BW, 12x fewer LDGs!)
   const float4* pbase4 = reinterpret_cast<const float4*>(pair_out + static_cast<size_t>(t) * N_SLOTS * 2048 + g * 512);
   float4* sp_dst4 = reinterpret_cast<float4*>(s_part[s] + g * 512);
@@ -4360,6 +4325,69 @@ k_q4_moe_lnord_combine_hc_norm(
     for (int i = 0; i < 16; ++i) s_part[0][goff + lane + 32 * i] = z[i];
   }
   __syncthreads();
+}
+
+template <int N_SLOTS>
+__global__ void __launch_bounds__(512, 1) k_lno_store_ffn(
+    const float* pair_out, const int8_t* sg_out_w2, const float* sh_out, const float* sh_g, float* y) {
+  __shared__ __align__(16) float part[4][2048];
+  const int t = blockIdx.x, tid = threadIdx.x;
+  const int s = tid >> 7, g = (tid >> 5) & 3, lane = tid & 31;
+  const float gate = (s == 0 && sh_out && sh_g) ? lb_ldca_f32(sh_g + t) : 1.0f;
+  const uint32_t mask = (s == 0 && sg_out_w2) ? lb_load_sign16_mask(sg_out_w2 + g * 512, lane) : 0u;
+  lno_reduce_ffn<N_SLOTS>(part, pair_out, sg_out_w2, sh_out, gate, mask, t, s, g, lane);
+  reinterpret_cast<float4*>(y)[t * 512 + tid] = reinterpret_cast<float4*>(part[0])[tid];
+}
+
+// ---- Cooperative 16-Warp float4 1-CTA/Token Combine + 1x FWHT + Parallel 4-Stream HC + Next RMSNorm! ----
+//   - ALL 16 warps preload H & next_w1p in float4 (4x fewer LDG instructions) BEFORE q4_pdl_wait()!
+//   - ALL 16 warps cooperatively load pair_out in float4 (2-3 slots/warp -> 4x parallelism, 12x fewer LDGs!)
+//   - ONLY s==0 runs lno_wfwht512 ONCE (4x less FWHT!) & adds optional sh_g*sh_out_unrot!
+//   - ALL 16 warps run float4 H update + RMSNorm + 8-lane sub-warp zero-pack-shfl Q8_32 quant IN PARALLEL!
+template <int N_SLOTS, bool NeedQ8, bool UsePDL>
+__global__ void __launch_bounds__(512, 1)
+k_q4_moe_lnord_combine_hc_norm(
+    const float* pair_out,                 // [T, N_SLOTS, 2048] (mutable!)
+    const int8_t* __restrict__ sg_out_w2,  // [2048] or nullptr
+    const float* sh_out_unrot,             // [T, 2048] optional unrotated shared expert output (mutable!)
+    const float* sh_g_unrot,               // [T] optional sigmoid gate for sh_out_unrot (mutable!)
+    float* H, const float* inj4, const float* __restrict__ next_w1p,
+    float* __restrict__ Hn_next, __half* __restrict__ Hn_h_next,
+    int32_t* __restrict__ Hn_qx_next, float* __restrict__ Hn_xsc_next, float eps) {
+  __shared__ __align__(16) float s_part[4][2048];  // 32 KiB SMEM: cooperative pair_out partial + reused s_y!
+  __shared__ float s_ss[4][4];
+  const int t    = static_cast<int>(blockIdx.x);
+  const int tid  = threadIdx.x;     // 0..511 (16 warps)
+  const int warp = tid >> 5;        // 0..15
+  const int s    = warp >> 2;       // 0..3 (HC stream)
+  const int g    = warp & 3;        // 0..3 (H512 group)
+  const int lane = tid & 31;
+
+  // Preload ALL 4 streams' H, next_w1p, and inj4 in float4 IN PARALLEL BEFORE PDL wait!
+  const float4* wp4 = next_w1p ? reinterpret_cast<const float4*>(next_w1p + static_cast<size_t>(s) * 2048 + g * 512) : nullptr;
+  float4* hs4       = reinterpret_cast<float4*>(H + (static_cast<size_t>(t) * 4 + s) * 2048 + g * 512);
+  const float alpha = UsePDL ? lb_ldcg_f32(inj4 + static_cast<size_t>(t) * 4 + s)
+                             : lb_ldca_f32(inj4 + static_cast<size_t>(t) * 4 + s);
+  const float shg = (s == 0 && sh_out_unrot)
+                        ? (sh_g_unrot ? (UsePDL ? lb_ldcg_f32(sh_g_unrot + t) : lb_ldca_f32(sh_g_unrot + t)) : 1.0f)
+                        : 0.0f;
+  float4 hv4[4], wv4[4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int idx = lane + 32 * i;
+    hv4[i] = UsePDL ? lb_ldcg_f4(hs4 + idx) : lb_ldca_f4(hs4 + idx);
+    wv4[i] = wp4 ? lb_ldro_f4(wp4 + idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  const uint32_t sg_mask = (s == 0 && sg_out_w2) ? lb_load_sign16_mask(sg_out_w2 + g * 512, lane) : 0u;
+  if constexpr (UsePDL) lb_pdl_wait();
+
+  if constexpr (N_SLOTS == 1) {
+    // Already reduced, unrotated and steered. Resume at the ordinary HC update.
+    reinterpret_cast<float4*>(s_part[0])[tid] = lb_ldca_f4(reinterpret_cast<const float4*>(pair_out) + t * 512 + tid);
+    __syncthreads();
+  } else {
+    lno_reduce_ffn<N_SLOTS>(s_part, pair_out, sg_out_w2, sh_out_unrot, shg, sg_mask, t, s, g, lane);
+  }
 
   // Step 2: ALL 4 streams (16 warps) run float4 H update + RMSNorm + optional zero-shfl-pack Q8_32 quant IN PARALLEL!
   const float4* sy4 = reinterpret_cast<const float4*>(s_part[0] + g * 512);
@@ -5526,11 +5554,8 @@ k_q4_moe_lnord_w2_direct(
 #endif
 
 template <int N_SLOTS, bool UsePDL>
-inline void launch_combine_hc_norm_dispatch(
+inline void launch_combine_hc_norm_kernel(
     const float* d_pair_out, const int8_t* sg_out_w2, const Q4MoeLnordHcDesc* hc, int T, cudaStream_t s) {
-  if (hc->ev_sh_ready != nullptr) {
-    cudaStreamWaitEvent(s, hc->ev_sh_ready, 0);
-  }
   const bool need_q8 = (hc->Hn_qx_next != nullptr && hc->Hn_xsc_next != nullptr);
   if constexpr (UsePDL) {
     if (need_q8) {
@@ -5563,6 +5588,23 @@ inline void launch_combine_hc_norm_dispatch(
           hc->Hn_next, hc->Hn_h_next, hc->Hn_qx_next, hc->Hn_xsc_next, hc->eps);
     }
   }
+}
+
+template <int N_SLOTS, bool UsePDL>
+inline void launch_combine_hc_norm_dispatch(
+    const float* d_pair_out, const int8_t* sg_out_w2, const Q4MoeLnordHcDesc* hc, int T, cudaStream_t s) {
+  if (hc->ev_sh_ready != nullptr) {
+    cudaStreamWaitEvent(s, hc->ev_sh_ready, 0);
+  }
+  const auto& op = hc->steer;
+  if (!op.engine) {
+    launch_combine_hc_norm_kernel<N_SLOTS, UsePDL>(d_pair_out, sg_out_w2, hc, T, s);
+    return;
+  }
+  // Ordinary stream ordering across the steering kernels, including during graph capture.
+  k_lno_store_ffn<N_SLOTS><<<T, 512, 0, s>>>(d_pair_out, sg_out_w2, hc->sh_out_unrot, hc->sh_g_unrot, op.y);
+  op.engine->apply_ffn(op.layer, op.y, T, s);
+  launch_combine_hc_norm_kernel<1, false>(op.y, nullptr, hc, T, s);
 }
 
 template <int K_W13, int K_SH, bool UsePDL>

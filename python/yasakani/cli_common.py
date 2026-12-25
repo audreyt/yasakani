@@ -612,57 +612,67 @@ def run_serve(
 
     Guarantees ``runner_.close()`` AND ``eng.close()`` under ``state.gen_lock`` during shutdown.
     """
+    from . import qwen4_kv_control
     from .server import ApiState, bind
 
     h = hooks or hooks_from_cli_module()
     state = ApiState(cfg)
     state.version = h.version
-    try:
-        httpd = bind(state)
-    except OSError as ex:
-        raise YasakaniError(
-            "cannot listen on %s:%d (%s).  Is another server already using this port?  Use --port to pick another."
-            % (args.host, args.port, ex.strerror or type(ex).__name__)
-        )
-    cfg.port = httpd.server_address[1]
-    h.stop_on_signals()
-    threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.2), name=thread_name, daemon=True).start()
-    base = "http://%s:%d" % ("[%s]" % args.host if ":" in args.host else args.host, cfg.port)
-    h.say("listening on %s  (answers /health while the model loads)" % base)
-    eng = sched = None
-    try:
-        eng, runner, sched, ready_lines = setup_fn(state, cfg, base)
-        state.runner = runner
-        for line in ready_lines:
-            h.say(line)
-        h.say("stop with Ctrl+C")
-        while True:
-            h.sleep(0.5)
-            if sched is not None and sched.error is not None:
-                h.sleep(1.0)
-                h.say("error: the engine failed (%s); the server stops" % sched.error)
-                return 1
-    except KeyboardInterrupt:
-        h.say("stopping ...")
-        return 0
-    finally:
-        runner_ = state.runner
-        state.runner = None
-        httpd.shutdown()
-        if sched is not None:
-            sched.close()
-        if eng is not None:
-            cancel_fn = getattr(eng, "cancel", None)
-            if callable(cancel_fn):
-                cancel_fn()
-            with state.gen_lock:
-                if runner_ is not None and callable(getattr(runner_, "close", None)):
+    with qwen4_kv_control.control_channel(qwen4=state.cfg.qwen4) as kv_channel:
+        try:
+            httpd = bind(state)
+        except OSError as ex:
+            raise YasakaniError(
+                "cannot listen on %s:%d (%s).  Is another server already using this port?  Use --port to pick another."
+                % (args.host, args.port, ex.strerror or type(ex).__name__)
+            )
+        cfg.port = httpd.server_address[1]
+        h.stop_on_signals()
+        threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.2), name=thread_name, daemon=True).start()
+        base = "http://%s:%d" % ("[%s]" % args.host if ":" in args.host else args.host, cfg.port)
+        h.say("listening on %s  (answers /health while the model loads)" % base)
+        eng = sched = runner_ = None
+        try:
+            eng, runner_, sched, ready_lines = setup_fn(state, cfg, base)
+            if kv_channel is not None and (
+                sched is not None or getattr(eng, "dynamic_kv", False) is not True
+                or not callable(getattr(eng, "kv_control", None))
+            ):
+                raise YasakaniError("KV control requires a single dynamic Qwen4 CUDA engine")
+            state.runner = runner_
+            for line in ready_lines:
+                h.say(line)
+            h.say("stop with Ctrl+C")
+            while True:
+                h.sleep(0.1 if kv_channel is not None else 0.5)
+                if kv_channel is not None and not qwen4_kv_control.service_control(kv_channel, eng, state.gen_lock):
+                    eng = None  # Already closed under gen_lock.
+                    h.say("error: fatal KV control failure; restart the server")
+                    return 1
+                if sched is not None and sched.error is not None:
+                    h.sleep(1.0)
+                    h.say("error: the engine failed (%s); the server stops" % sched.error)
+                    return 1
+        except KeyboardInterrupt:
+            h.say("stopping ...")
+            return 0
+        finally:
+            state.runner = None
+            httpd.shutdown()
+            if sched is not None:
+                sched.close()
+            if eng is not None:
+                cancel_fn = getattr(eng, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                with state.gen_lock:
+                    if runner_ is not None and callable(getattr(runner_, "close", None)):
+                        runner_.close()
+                    eng.close()
+            elif runner_ is not None and callable(getattr(runner_, "close", None)):
+                with state.gen_lock:
                     runner_.close()
-                eng.close()
-        elif runner_ is not None and callable(getattr(runner_, "close", None)):
-            with state.gen_lock:
-                runner_.close()
-        httpd.server_close()
+            httpd.server_close()
 
 
 def _default_user_message(text: str, pending_images: List[Any]) -> dict:

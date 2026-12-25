@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decode.hpp"
-#include "prefix.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include <chrono>
+#include <limits>
 
 namespace yskn::nano {
 using Clock = std::chrono::steady_clock;
@@ -11,37 +11,7 @@ static double elapsed(Clock::time_point start, Clock::time_point end) {
 }
 
 void require(const basalt::model::Result& r) {
-    if (r.status == basalt::model::Status::Refused) throw std::invalid_argument(r.message);
     if (!r.ok()) throw std::runtime_error(r.message);
-}
-
-void Engine::low_memory(bool low) {
-    int64_t slots = -1;
-    require(session.set_low_memory(low, slots));
-    sleeping = low;
-}
-
-// Only called at a command boundary. The single-stream protocol has no
-// in-flight generation here. Let the tier reclaim what the KV released.
-void Engine::trim(int positions) {
-    // A single large VMM extent cannot be split by kv_trim(n). No live
-    // device prefix crosses a request boundary; checkpoints live in RAM.
-    // Drop the extent and rewarm at most what was already in use.
-    const int warm = std::min(high_water, positions);
-    session.kv_trim(0);
-    high_water = 0;
-    if (warm > 0 && !sleeping) {
-        const auto back = session.kv_back(warm);
-        if (back.ok()) high_water = warm;
-        else if (back.status != basalt::model::Status::Refused) require(back);
-        // Under pressure keep the smaller ceiling but leave pages lazy.
-    }
-    if (!sleeping) low_memory(false);
-}
-
-void Engine::finish_request(int used) {
-    high_water = std::max(high_water, used);
-    if (idle_context >= 0 && high_water > idle_context) trim(idle_context);
 }
 
 namespace {
@@ -83,32 +53,119 @@ struct Window {
         return keep;
     }
 };
+struct EncodedImage {
+    size_t offset = 0;
+    std::vector<float> rows;
+    int n_rows = 0;
+    basalt::model::ImageGrid grid{};
+};
+
+struct ImagesScope {
+    basalt::model::ModelSession& session;
+    bool active = false;
+    explicit ImagesScope(basalt::model::ModelSession& s) : session(s) {}
+    void begin() {
+        if (!active) {
+            session.images_begin({});
+            active = true;
+        }
+    }
+    void end() {
+        if (active) {
+            active = false;
+            session.images_done();
+        }
+    }
+    ~ImagesScope() { end(); }
+};
 }  // namespace
 
 Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& emit) {
-    if (e.sleeping) throw std::invalid_argument("experts lent; send WAKE before GEN");
-    if (q.prompt.empty() || q.limit < 1 || q.prompt.size() + q.limit > static_cast<size_t>(e.context))
+    if (e.context < 1 || q.prompt.empty() || q.limit < 1)
         throw std::invalid_argument("prompt and completion must fit context");
+    const auto ctx = static_cast<size_t>(e.context);
+    if (q.prompt.size() > ctx || static_cast<size_t>(q.limit) > ctx - q.prompt.size())
+        throw std::invalid_argument("prompt and completion must fit context");
+    validate_request_images(q.prompt, q.images, e.vision, e.img_token);
+
     const int cap = std::min(max_rows, e.session.max_verify_window());
     const auto start = Clock::now();
-    const int before = static_cast<int>(q.prompt.size()) - 1;
-    Result result;
-    const auto prefix = Tokens(q.prompt).first(q.prompt.size() - 1);
-    if (!q.cache.empty()) {
-        if (!e.prefix || !e.prefix->budget) throw std::invalid_argument("enable --cache-mib first");
-        result.reused = e.prefix->restore(e.session, q.cache, prefix);
+
+    std::vector<EncodedImage> encoded;
+    size_t expanded = q.prompt.size();
+    if (!q.images.empty()) {
+        if (e.n_embd <= 0) throw std::runtime_error("invalid model embedding width");
+        encoded.reserve(q.images.size());
+        ImagesScope scope(e.session);
+        scope.begin();
+        for (const auto& img : q.images) {
+            EncodedImage blk;
+            blk.offset = img.offset;
+            const auto r = e.session.encode_image(img.bytes.data(), img.bytes.size(), blk.rows, blk.n_rows, blk.grid);
+            if (!r.ok()) {
+                if (auto code = basalt::kernels::wait_abort_code())
+                    throw std::runtime_error(basalt::kernels::wait_abort_text(code));
+                if (r.status == basalt::model::Status::Refused ||
+                    r.status == basalt::model::Status::NotImplemented ||
+                    (r.status == basalt::model::Status::Error && is_recoverable_encode_error(r.message)))
+                    throw std::invalid_argument(r.message.empty() ? "image encoding refused" : r.message);
+                throw std::runtime_error(r.message.empty() ? "image encoding failed" : r.message);
+            }
+            if (blk.n_rows < 1 ||
+                static_cast<size_t>(blk.n_rows) > std::numeric_limits<size_t>::max() / static_cast<size_t>(e.n_embd) ||
+                blk.rows.size() != static_cast<size_t>(blk.n_rows) * static_cast<size_t>(e.n_embd))
+                throw std::runtime_error("image encoder returned inconsistent embedding shape");
+            const size_t extra = static_cast<size_t>(blk.n_rows - 1);
+            const size_t headroom = ctx - expanded - static_cast<size_t>(q.limit);
+            if (extra > headroom)
+                throw std::invalid_argument("expanded prompt and completion must fit context");
+            expanded += extra;
+            encoded.push_back(std::move(blk));
+        }
+        scope.end();
     }
-    if (prefix.size() > result.reused) {
-        basalt::model::PrefillRequest p;
-        p.pos = static_cast<int64_t>(result.reused);
-        p.tokens = q.prompt.data() + result.reused;
-        p.n_tokens = static_cast<int>(prefix.size() - result.reused);
-        p.rows_after = 0;
-        require(e.session.prefill_chunk(p));
+
+    const int before = static_cast<int>(expanded) - 1;
+    if (before > 0) {
+        if (encoded.empty()) {
+            basalt::model::PrefillRequest p;
+            p.tokens = q.prompt.data();
+            p.n_tokens = before;
+            p.rows_after = 0;
+            require(e.session.prefill_chunk(p));
+        } else {
+            int64_t pos = 0;
+            size_t done = 0;
+            const size_t n_pre = q.prompt.size() - 1;
+            for (size_t i = 0; i <= encoded.size(); ++i) {
+                const size_t end = i < encoded.size() ? encoded[i].offset : n_pre;
+                if (end > done) {
+                    basalt::model::PrefillRequest p;
+                    p.tokens = q.prompt.data() + done;
+                    p.n_tokens = static_cast<int>(end - done);
+                    p.pos = pos;
+                    p.rows_after = static_cast<int64_t>(before) - (pos + p.n_tokens);
+                    require(e.session.prefill_chunk(p));
+                    pos += p.n_tokens;
+                    done = end;
+                }
+                if (i < encoded.size()) {
+                    require(e.session.prefill_embeddings(encoded[i].rows.data(), encoded[i].n_rows,
+                                                         pos, encoded[i].grid));
+                    pos += encoded[i].n_rows;
+                    done = encoded[i].offset + 1;
+                    encoded[i].rows.clear();
+                    encoded[i].rows.shrink_to_fit();
+                }
+            }
+            if (pos != before) throw std::runtime_error("multimodal prefill position mismatch");
+        }
         e.session.end_prompt();
-        if (!q.cache.empty()) e.prefix->save(e.session, q.cache, prefix);
     }
-    History history(Tokens(q.prompt).first(before));
+
+    Result result;
+    result.prompt_tokens = expanded;
+    History history(Tokens(q.prompt).first(q.prompt.size() - 1));
     Token anchor = q.prompt.back();
     auto sampler = q.sampling;
     const auto initial = e.session.expert_counts();
@@ -124,7 +181,15 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
         w.ids[0] = anchor;
         if (result.generated) {
             require(e.session.round_begin(1));
-            const auto suffix = misses < 2 ? history.propose(anchor, room) : Tokens{};
+            auto suffix = misses < 2 ? history.propose(anchor, room) : Tokens{};
+            if (e.img_token >= 0) {
+                for (size_t i = 0; i < suffix.size(); ++i) {
+                    if (suffix[i] == e.img_token) {
+                        suffix = suffix.first(i);
+                        break;
+                    }
+                }
+            }
             if (!suffix.empty()) {
                 w.copy = true;
                 w.rows += static_cast<int>(suffix.size());
