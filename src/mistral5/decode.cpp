@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decode.hpp"
+#include "prefix.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include <chrono>
 #include <limits>
@@ -126,45 +127,70 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
     }
 
     const int before = static_cast<int>(expanded) - 1;
+    int64_t resumed = 0;
     if (before > 0) {
-        if (encoded.empty()) {
-            basalt::model::PrefillRequest p;
-            p.tokens = q.prompt.data();
-            p.n_tokens = before;
-            p.rows_after = 0;
-            require(e.session.prefill_chunk(p));
-        } else {
-            int64_t pos = 0;
-            size_t done = 0;
-            const size_t n_pre = q.prompt.size() - 1;
-            for (size_t i = 0; i <= encoded.size(); ++i) {
+        const size_t n_pre = q.prompt.size() - 1;
+        std::vector<int64_t> stops;
+        if (e.prefix) {
+            std::vector<Key> keys;
+            keys.reserve(static_cast<size_t>(before));
+            for (size_t i = 0, done = 0; i <= encoded.size(); ++i) {
                 const size_t end = i < encoded.size() ? encoded[i].offset : n_pre;
-                if (end > done) {
-                    basalt::model::PrefillRequest p;
-                    p.tokens = q.prompt.data() + done;
-                    p.n_tokens = static_cast<int>(end - done);
-                    p.pos = pos;
-                    p.rows_after = static_cast<int64_t>(before) - (pos + p.n_tokens);
-                    require(e.session.prefill_chunk(p));
-                    pos += p.n_tokens;
-                    done = end;
-                }
+                for (auto at = static_cast<int64_t>(keys.size()); at <= static_cast<int64_t>(keys.size() + end - done); at += prompt_grid)
+                    if (at) stops.push_back(at);
+                for (; done < end; ++done) keys.push_back(static_cast<Key>(q.prompt[done]));
                 if (i < encoded.size()) {
-                    require(e.session.prefill_embeddings(encoded[i].rows.data(), encoded[i].n_rows,
-                                                         pos, encoded[i].grid));
-                    pos += encoded[i].n_rows;
-                    done = encoded[i].offset + 1;
-                    encoded[i].rows.clear();
-                    encoded[i].rows.shrink_to_fit();
+                    const Key picture = e.prefix->picture(q.images[i].bytes);
+                    for (int row = 0; row < encoded[i].n_rows; ++row) keys.push_back(picture + static_cast<Key>(row));
+                    ++done;
                 }
             }
-            if (pos != before) throw std::runtime_error("multimodal prefill position mismatch");
+            resumed = e.prefix->resume(keys);
+            // Each mark takes the prompt's room from the expert copies again, so only the last one and a few on the way.
+            const int64_t last = stops.empty() ? 0 : stops.back();
+            std::erase_if(stops, [&](int64_t at) { return at <= resumed || (at != last && at % (3 * prompt_grid)); });
+            e.prefix->read(std::move(keys));
         }
+        int64_t pos = 0;
+        size_t done = 0;
+        auto stop = stops.begin();
+        for (size_t i = 0; i <= encoded.size(); ++i) {
+            const size_t end = i < encoded.size() ? encoded[i].offset : n_pre;
+            const auto known = std::clamp<int64_t>(resumed - pos, 0, static_cast<int64_t>(end - done));
+            pos += known;
+            done += static_cast<size_t>(known);
+            for (;;) {
+                if (stop != stops.end() && *stop == pos) {
+                    e.prefix->mark(pos);
+                    ++stop;
+                }
+                if (done == end) break;
+                basalt::model::PrefillRequest p;
+                p.tokens = q.prompt.data() + done;
+                p.n_tokens = static_cast<int>(end - done);
+                if (stop != stops.end()) p.n_tokens = static_cast<int>(std::min<int64_t>(p.n_tokens, *stop - pos));
+                p.pos = pos;
+                p.rows_after = static_cast<int64_t>(before) - (pos + p.n_tokens);
+                require(e.session.prefill_chunk(p));
+                pos += p.n_tokens;
+                done += static_cast<size_t>(p.n_tokens);
+            }
+            if (i < encoded.size()) {
+                if (pos >= resumed)
+                    require(e.session.prefill_embeddings(encoded[i].rows.data(), encoded[i].n_rows, pos, encoded[i].grid));
+                pos += encoded[i].n_rows;
+                done = encoded[i].offset + 1;
+                encoded[i].rows.clear();
+                encoded[i].rows.shrink_to_fit();
+            }
+        }
+        if (pos != before) throw std::runtime_error("multimodal prefill position mismatch");
         e.session.end_prompt();
     }
 
     Result result;
     result.prompt_tokens = expanded;
+    result.resumed = static_cast<size_t>(resumed);
     History history(Tokens(q.prompt).first(q.prompt.size() - 1));
     Token anchor = q.prompt.back();
     auto sampler = q.sampling;
@@ -225,8 +251,8 @@ Result generate(Engine& e, const Request& q, const std::function<void(Tokens)>& 
     const auto last = e.session.expert_counts();
     result.counts = {last.hits - initial.hits, last.lookups - initial.lookups,
                      last.offloaded - initial.offloaded, last.files - initial.files};
-    std::fprintf(stderr, "yskn_nano: %d tokens, %.3f ms, %d windows (%d lookup), %lld file lookups\n",
-                 result.generated, result.decode_ms, result.windows, result.lookup, (long long)result.counts.files);
+    std::fprintf(stderr, "yskn_nano: prompt %zu, %zu kept, %.3f ms; %d tokens, %.3f ms, %d windows (%d lookup), %lld file lookups\n",
+                 result.prompt_tokens, result.resumed, result.prefill_ms, result.generated, result.decode_ms, result.windows, result.lookup, (long long)result.counts.files);
     return result;
 }
 }  // namespace yskn::nano

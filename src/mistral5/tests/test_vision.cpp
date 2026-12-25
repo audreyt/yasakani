@@ -2,6 +2,7 @@
 // Host tests for Mistral 5 Nano vision (validation, hex/file decoding, interleaved multimodal prefill,
 // expanded prompt accounting, error recovery, and the --serve --vision pipe protocol). No GPU required.
 #include "../protocol.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 
 #include <chrono>
@@ -18,6 +19,11 @@ static unsigned long long g_wait_abort = 0;
 unsigned long long wait_abort_code() { return g_wait_abort; }
 std::string wait_abort_text(unsigned long long) { return "unexpected device timeout"; }
 }  // namespace basalt::kernels
+
+namespace basalt::core {  // no running state in this session
+bool running_copy_out(const RunningState&, uint8_t*, std::string&) { return false; }
+bool running_copy_in(const RunningState&, const uint8_t*, std::string&) { return false; }
+}  // namespace basalt::core
 
 namespace {
 using namespace yskn::nano;

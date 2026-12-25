@@ -2,6 +2,7 @@
 // YASAKANI single-stream Nano. Basalt's MIT model libraries supply the pack,
 // tokenizer, CPU expert pool and GPU math. The decode scheduler lives here.
 #include "protocol.hpp"
+#include "prefix.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/device.hpp"
@@ -23,7 +24,7 @@ struct Options {
     std::string model, prompt, log, kv = "int8";
     std::vector<std::string> images;
     bool server = false, inspect = false, tokenize = false, frozen = false, vision = false;
-    int context = 32768, limit = 512, workers = 0;
+    int context = 32768, limit = 512, workers = 0, prefix = 0;
 };
 
 Options parse(int argc, char** argv) {
@@ -45,6 +46,7 @@ Options parse(int argc, char** argv) {
             else if (key == "--max-context") o.context = number<int>(value);
             else if (key == "--max-new") o.limit = number<int>(value);
             else if (key == "--workers") o.workers = number<int>(value);
+            else if (key == "--prefix-cache") o.prefix = number<int>(value);
             else if (key == "--kv") o.kv = value;
             else if (key != "--gpu" || value != "0") throw std::invalid_argument("unsupported option: " + key + " " + value);
         }
@@ -56,8 +58,8 @@ Options parse(int argc, char** argv) {
     if (o.images.size() > max_images)
         throw std::invalid_argument("at most 4 --image files are supported");
     if ((o.kv != "int8" && o.kv != "fp8") || o.context < 1024 || o.context > 1048576 ||
-        o.limit < 1 || o.workers < 0 || o.workers > 256)
-        throw std::invalid_argument("invalid KV format, context, token limit or worker count");
+        o.limit < 1 || o.workers < 0 || o.workers > 256 || o.prefix < 0)
+        throw std::invalid_argument("invalid KV format, context, token limit, prefix cache or worker count");
     return o;
 }
 
@@ -207,6 +209,8 @@ int run(const Options& o) {
     }
     Engine engine{*started.sessions.front(), o.context, text.eos, log.get(),
                   o.vision, text.img, static_cast<int>(desc.n_embd)};
+    Prefix prefix(engine.session, static_cast<size_t>(o.prefix) << 20);
+    if (o.server && o.prefix) engine.prefix = &prefix;
     std::fprintf(stderr, "YASAKANI Nano: %s, %s KV, %d context, %d verify rows%s\n",
                  id.quant.c_str(), o.kv.c_str(), engine.context, engine.session.max_verify_window(),
                  engine.vision ? ", vision" : "");
@@ -227,6 +231,7 @@ int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::puts("yskn_nano --model PACK (--prompt TEXT [--image FILE ...] [--tokenize] [--max-new N] | --serve)\n"
                   "          [--vision] [--max-context N] [--kv int8|fp8] [--gpu 0] [--workers N] [--draft-log FILE]\n"
+                  "          [--prefix-cache MIB]  read only what is new in a prompt; RAM for conversations that wait\n"
                   "          [--diag-tier-frozen]  fix expert placement for numerical parity checks");
         return 0;
     }

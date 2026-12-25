@@ -49,7 +49,38 @@ prints its IDs without starting the model. `--serve` is a local standard-input p
 Wait for `READY`, then send `GEN 32 temperature=0 top_p=0.95 top_k=20 seed=1 1,3,14603,1460,1032,2984,9314,1032,2130,1063,4`
 followed by a newline. Read `T` lines through `DONE` or `ERR`. Send `QUIT` to exit. Nonzero temperatures require
 a seed and `top_k` from 1 to 64. See [vision input](MISTRAL5_VISION.md) for opt-in `--vision`, `--image`
-and `img=<offset>:<hex>` multimodal requests. No tool, multi-slot or conversation-cache interface is implemented here.
+and `img=<offset>:<hex>` multimodal requests. No tool or multi-slot interface is implemented here.
+
+## Read only what is new
+
+`--serve --prefix-cache MIB` keeps what it has read. It is off by default. A `GEN` whose prompt begins like an earlier
+one goes on from the last saved state inside the common beginning, so an edited or compacted conversation reuses the
+part before the change. There is no key to send. `MIB` bounds the RAM for conversations that wait while another
+uses the card. The saved states of the one on the card (about 30 MiB each, at most six) come on top.
+
+- Tokens are compared one by one, pictures byte by byte. No hash decides a hit.
+- States are saved on Basalt's 16,384-token prompt grid, so a resumed read has the same chunks as a full one. Up to
+  one chunk before the new text is read again.
+- A conversation that does not fit the budget is not kept, and is read from the start.
+- Any client of the process can find out by timing whether a beginning was read before. Do not share it between
+  untrusted clients.
+
+`prompt N, K kept` on standard error tells how many positions were reused. `test_nano_prefix` needs no GPU: it compares
+resumed and full reads over random conversations in turn, with edits, cuts and pictures.
+
+Measured 2026-12-25 on the machine below, 1,048,576 context, INT8 KV, one run each. The second prompt adds about 500
+tokens to the first. Seconds are prefill:
+
+| Prompt tokens | Full read | Resumed | Kept |
+|---:|---:|---:|---:|
+| 120,525 | 9.13 | 0.85 | 114,688 |
+| 205,525 | 18.46 | 1.23 | 196,608 |
+| 380,525 | 47.20 | 0.99 | 376,832 |
+
+For 22 prompts the recurrent state and the KV cells after the prompt were compared with those of a full read. 18 were
+bit-identical. The other four ended in at most 320 rows or held a picture. Such rows run in windows, where a CPU expert
+and a GPU expert can round differently; full reads of the same four in another order differed from each other as well.
+With 2,048 MiB the process grew by about 2.5 GiB over these prompts.
 
 ## Compare
 
